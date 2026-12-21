@@ -54,6 +54,7 @@
   "notify.notOpened": "Could not open it",
   "notify.notRestored": "Could not restore it. It is still in the drawer.",
   "notify.notDeleted": "Could not delete it",
-  "notify.editsKept": "Some edits could not be saved: is the disk full? They are kept encrypted in memory and go in the next time you unlock. Do that before you restart.",
-  "notify.editsLost": "Some edits could not be saved when the drawer locked."
+  "notify.editsKept": "Some files could not be saved: is the disk full? They are kept encrypted in memory and go in the next time you unlock. Do that before you restart.",
+  "notify.lockPartial": "The drawer is NOT fully locked: some files could not be saved or encrypted and are still decrypted in memory. Free some space and unlock again to save them, before you restart.",
+  "notify.lockFailed": "The drawer could not lock. Run “oma-gami lock” in a terminal to see why."
 }

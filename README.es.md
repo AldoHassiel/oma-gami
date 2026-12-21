@@ -71,7 +71,7 @@ Lo demás que usa (Python, `grim`, `slurp`, `wl-clipboard`) viene con Omarchy.
 | Clic derecho en un archivo | Abrir, restaurar a donde estaba, eliminar |
 | Clic derecho en la parte vacía | Nueva carpeta, documento o nota, pegar, cambiar la contraseña y elegir si el pliegue muestra tus ventanas o solo el fondo |
 
-Bloquear la pantalla o cerrar la sesión siempre bloquea el cajón. Guarda antes lo que tengas abierto: lo que una aplicación guarde después de bloquear se pierde, porque la copia en memoria ya no existe. Los archivos nuevos que guardes junto a uno abierto entran en el cajón al bloquear.
+Bloquear la pantalla o cerrar la sesión siempre bloquea el cajón. Guarda antes lo que tengas abierto: lo que una aplicación guarde después de bloquear se pierde, porque la copia en memoria ya no existe. Los archivos nuevos que guardes junto a uno abierto entran en el cajón al bloquear, también los temporales que deje ahí una aplicación.
 
 ### Desde la terminal
 
@@ -95,7 +95,7 @@ oma-gami passwd                   # cambiar la contraseña
 - **Instantáneas.** Un archivo que ya estaba en tu disco puede seguir en instantáneas anteriores de btrfs después de meterlo en el cajón. Pegar, arrastrar desde el navegador y la captura directa no tocan el disco: úsalos para lo más delicado. Las instantáneas que incluyan `/var/lib` también pueden conservar la clave antigua cuando cambias la contraseña, y la contraseña vieja la sigue abriendo.
 - Los SSD y btrfs no garantizan un borrado seguro, así que no se promete.
 - Se quitan las miniaturas y las entradas de archivos recientes de lo que metes. Lo que cada aplicación guarde por su cuenta queda fuera de alcance.
-- Si el disco está lleno al bloquear, los cambios que no se puedan guardar se quedan cifrados en memoria y entran al volver a desbloquear. Si reinicias antes, se pierden.
+- Al bloquear, un archivo solo se borra de la memoria cuando ya está a salvo en el cajón. Si el disco está lleno, lo que no se pueda guardar se queda cifrado en memoria y entra al volver a desbloquear; si la memoria también está llena, se queda ahí sin cifrar y el cajón te avisa de que no se bloqueó del todo. Si reinicias antes de desbloquear, se pierde.
 - No ha pasado una auditoría independiente. Ten una copia de seguridad de lo que no puedas perder.
 
 ## Desinstalación

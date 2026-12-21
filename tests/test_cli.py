@@ -330,11 +330,167 @@ class CliTest(unittest.TestCase):
         self.unlock()
         folder = os.path.dirname(self.path_of(item))
         self.write(os.path.join(folder, "export.pdf"), "new")
-        self.write(os.path.join(folder, ".~lock.a.txt#"), "junk")
-        self.write(os.path.join(folder, "a.txt~"), "junk")
+        # Whatever it is called: it could be the only copy of something.
+        for name in (".a.txt.swp", "a.txt~", "b.tmp", "sub/deep.bak"):
+            self.write(os.path.join(folder, name), name)
+        os.symlink("/etc/hostname", os.path.join(folder, "link"))
         self.cli("lock")
+        self.assertFalse(os.path.exists(self.run_dir()))
         self.unlock()
-        self.assertEqual(set(self.items()), {"a.txt", "export.pdf"})
+        items = self.items()
+        self.assertEqual(set(items), {"a.txt", "export.pdf", ".a.txt.swp", "a.txt~", "b.tmp", "deep.bak"})
+        self.assertEqual(self.read(self.path_of(items["deep.bak"]["id"])), "sub/deep.bak")
+        self.cli("lock")
+        self.assertEqual(len(self.blobs()), 12, "opening them does not make more")
+
+    def opened_with_work(self):
+        """An opened item with an edit, and two new files beside it."""
+        item = self.put_text("a.txt", "old")
+        self.unlock()
+        path = self.path_of(item)
+        self.write(path, "secret edit")
+        self.write(os.path.join(os.path.dirname(path), "new.txt"), "secret new")
+        self.write(os.path.join(os.path.dirname(path), "other~"), "secret other")
+        return item
+
+    def assert_all_there(self, item):
+        self.unlock()
+        items = self.items()
+        self.assertEqual({n: self.read(self.path_of(m["id"])) for n, m in items.items()},
+                         {"a.txt": "secret edit", "new.txt": "secret new", "other~": "secret other"})
+        self.assertEqual(items["a.txt"]["id"], item)
+        self.assertFalse(os.path.exists(self.run_dir() + ".unsaved"))
+        self.cli("lock")
+        self.assertEqual(len(self.blobs()), 6)
+
+    def memory(self):
+        found = {}
+        for root in (self.run_dir(), self.run_dir() + ".unsaved"):
+            for folder, _, files in os.walk(root):
+                for name in files:
+                    with open(os.path.join(folder, name), "rb") as fh:
+                        found[os.path.join(folder, name)] = fh.read()
+        return found
+
+    def lock_failing(self, broken, code):
+        """Lock with some of the backend failing, as with a full disk."""
+        with self.backend() as mod:
+            broken(mod)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(mod.main(["lock"]), code, err.getvalue())
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir(), "id")), "the key never stays")
+
+    @staticmethod
+    def full(*args, **kw):
+        raise OSError(28, "No space left on device")
+
+    def test_new_files_survive_a_full_disk(self):
+        item = self.opened_with_work()
+        def disk(mod):
+            encrypt = mod.encrypt_stream
+            mod.encrypt_stream = lambda source, dest, pad=True: (
+                self.full() if dest.startswith(mod.store_dir()) else encrypt(source, dest, pad))
+        self.lock_failing(disk, 6)
+        self.assertFalse(os.path.exists(self.run_dir()))
+        self.assertFalse([d for d in self.memory().values() if b"secret" in d], "encrypted only")
+        self.assertEqual(self.cli("lock", check=False).returncode, 6, "it keeps saying so")
+        self.assert_all_there(item)
+
+    def test_one_file_that_fails_does_not_stop_the_others(self):
+        item = self.opened_with_work()
+        def one(mod):
+            put = mod.put_stream
+            mod.put_stream = lambda source, name, *a, **k: (
+                self.full() if name == "new.txt" else put(source, name, *a, **k))
+        self.lock_failing(one, 6)
+        self.assertEqual(len(self.blobs()), 4)
+        self.assert_all_there(item)
+
+    def test_full_disk_and_memory_is_a_failed_lock_that_loses_nothing(self):
+        item = self.opened_with_work()
+        self.lock_failing(lambda mod: setattr(mod, "encrypt_stream", self.full), 7)
+        self.assertEqual(sorted(self.memory().values()), [b"secret edit", b"secret new", b"secret other"])
+        self.assertEqual(self.cli("lock", check=False).returncode, 7, "locking again deletes nothing")
+        self.assertEqual(len(self.memory()), 3)
+        self.assert_all_there(item)
+
+    def test_nothing_is_deleted_when_nothing_works(self):
+        self.opened_with_work()
+        def everything(mod):
+            for name in ("encrypt_stream", "load_index", "store_opened"):
+                setattr(mod, name, self.full)
+            mod.p_rescue = lambda *parts: os.path.join("/proc/nowhere", *parts)
+        self.lock_failing(everything, 7)
+        self.assertEqual(sorted(self.memory().values()), [b"secret edit", b"secret new", b"secret other"])
+        # The next lock has no index any more, and still loses nothing.
+        self.assertEqual(self.cli("lock").returncode, 0)
+        self.assertEqual(self.memory(), {})
+        self.unlock()
+        texts = sorted(self.read(self.path_of(m["id"])) for m in json.loads(self.cli("list", "--json").stdout))
+        self.assertEqual(texts, ["old", "secret edit", "secret new", "secret other"])
+
+    def test_file_changed_right_before_the_wipe_survives(self):
+        item = self.opened_with_work()
+        path = os.path.join(self.run_dir(), "open", item, "new.txt")
+        with self.backend() as mod:
+            store = mod.store_opened
+            def racing(index):
+                safe = store(index)
+                self.write(path, "newer still")
+                return safe
+            mod.store_opened = racing
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(mod.main(["lock"]), 6)
+        self.unlock()
+        texts = [self.read(self.path_of(m["id"])) for m in json.loads(self.cli("list", "--json").stdout)]
+        self.assertIn("newer still", texts)
+
+    def test_version_kept_aside_never_replaces_a_later_one(self):
+        item = self.put_text("a.txt", "old")
+        self.unlock()
+        self.write(self.path_of(item), "first edit")
+        self.lock_failing(lambda mod: setattr(mod, "sync_one", self.full), 6)
+        with self.backend() as mod:
+            mod.recover = lambda: None  # still cannot go in
+            old, sys.stdin = sys.stdin, io.StringIO(PASSWORD + "\n")
+            try:
+                self.assertEqual(mod.main(["unlock"]), 0)
+            finally:
+                sys.stdin = old
+        self.write(self.path_of(item), "second edit")
+        self.cli("lock", check=False)
+        self.unlock()
+        texts = sorted(self.read(self.path_of(m["id"])) for m in json.loads(self.cli("list", "--json").stdout))
+        self.assertEqual(texts, ["first edit", "second edit"])
+
+    def test_deleting_or_restoring_leaves_files_beside_alone(self):
+        for command in ("delete", "restore"):
+            item = self.put_text("a.txt", "a")
+            self.unlock()
+            self.write(os.path.join(os.path.dirname(self.path_of(item)), command + ".txt"), command)
+            self.cli(command, item)
+            self.cli("lock")
+        self.unlock()
+        self.assertEqual({n: self.read(self.path_of(m["id"])) for n, m in self.items().items()},
+                         {"delete.txt": "delete", "restore.txt": "restore"})
+
+    def test_restore_stops_if_the_last_edit_cannot_be_saved(self):
+        item = self.put_text("a.txt", "old")
+        self.unlock()
+        path = self.path_of(item)
+        self.write(path, "edit")
+        with self.backend() as mod, contextlib.redirect_stderr(io.StringIO()):
+            mod.sync_one = self.full
+            self.assertEqual(mod.main(["restore", item]), 2)
+        self.assertEqual(self.read(path), "edit")
+
+    def test_uninstall_stops_with_files_still_to_be_saved(self):
+        self.opened_with_work()
+        self.lock_failing(lambda mod: setattr(mod, "encrypt_stream", self.full), 7)
+        self.fake_system()
+        self.assertIn("still to be saved", self.on_terminal(["uninstall"], [("[y/N]", "y")], code=2))
+        self.assertEqual(len(self.memory()), 3)
 
     def test_own_copy_pasted_back_restores_outside_the_runtime(self):
         self.unlock()
@@ -797,7 +953,7 @@ class CliTest(unittest.TestCase):
         with open(restored) as fh:
             self.assertEqual(fh.read(), "secreto", "files put in before still open")
 
-    def on_terminal(self, args, answers):
+    def on_terminal(self, args, answers, code=0):
         """Run a command on a terminal, answering each prompt in turn."""
         import pty, select, time
         pid, fd = pty.fork()
@@ -819,9 +975,9 @@ class CliTest(unittest.TestCase):
                 seen = len(text)
                 time.sleep(0.1)  # getpass drops what is typed before it asks
                 os.write(fd, (answers.pop(0)[1] + "\n").encode())
-        code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
         self.assertEqual(answers, [], "unanswered prompts; got: " + text)
-        self.assertEqual(code, 0, text)
+        self.assertEqual(status, code, text)
         return text
 
     def fake_system(self):

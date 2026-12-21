@@ -71,7 +71,7 @@ Everything else it uses (Python, `grim`, `slurp`, `wl-clipboard`) comes with Oma
 | Right click a file | Open, restore to where it came from, delete |
 | Right click the empty part | New folder, text document or note, paste, change the password, and choose whether the fold shows your windows or only the wallpaper |
 
-Locking the screen or logging out always locks the drawer. Save your open files first: what an app saves after the drawer is locked is lost, because the copy in memory is gone. New files saved next to an opened one go into the drawer when it locks.
+Locking the screen or logging out always locks the drawer. Save your open files first: what an app saves after the drawer is locked is lost, because the copy in memory is gone. New files saved next to an opened one go into the drawer when it locks, including the temporary ones an app leaves there.
 
 ### From the terminal
 
@@ -95,7 +95,7 @@ oma-gami passwd                   # change the password
 - **Snapshots.** A file that was already on your disk may remain in older btrfs snapshots after it is moved into the drawer. Pasting, dragging from the browser and direct screenshots never touch the disk, so use those for what matters most. Snapshots that include `/var/lib` may also keep the old key after you change the password, and the old password still opens it.
 - SSDs and btrfs give no guarantee of secure deletion, so none is promised.
 - Thumbnails and recent-file entries of what goes in are removed. What each app keeps on its own is out of reach.
-- If the disk is full when the drawer locks, edits that cannot be saved stay encrypted in memory and go in on the next unlock. A restart before that loses them.
+- Locking deletes a file from memory only once it is safely in the drawer. If the disk is full, what cannot be saved stays encrypted in memory and goes in on the next unlock; if memory is full too, it stays there decrypted and the drawer tells you it did not lock fully. A restart before you unlock again loses it.
 - It has had no independent audit. Keep a backup of anything you cannot lose.
 
 ## Uninstall

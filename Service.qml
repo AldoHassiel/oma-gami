@@ -314,6 +314,12 @@ Item {
     })
   }
 
+  function runLock() {
+    run(["lock"], function(code) {
+      if (code !== 0) root.notify(root.strings.t(code === 6 ? "notify.editsKept" : code === 7 ? "notify.lockPartial" : "notify.lockFailed"), "\u{F0026}")
+    })
+  }
+
   function lockNow() {
     unlocked = false
     epoch++
@@ -326,9 +332,7 @@ Item {
     paths = ({})
     graceUntil = 0
     graceTimer.stop()
-    run(["lock"], function(code) {
-      if (code !== 0) root.notify(root.strings.t(code === 6 ? "notify.editsKept" : "notify.editsLost"), "\u{F0026}")
-    })
+    runLock()
   }
 
   // ------------------------------------------------------------- gestures
@@ -467,7 +471,7 @@ Item {
       if (turn !== root.unlockTurn) {
         // Called off while it was being checked: it may have unlocked after
         // the lock that followed.
-        if (code === 0 && !root.unlocked) root.run(["lock"])
+        if (code === 0 && !root.unlocked) root.runLock()
         return
       }
       root.passwordChecking = false

@@ -54,6 +54,7 @@
   "notify.notOpened": "No se pudo abrir",
   "notify.notRestored": "No se pudo restaurar. Sigue en el cajón.",
   "notify.notDeleted": "No se pudo borrar",
-  "notify.editsKept": "Algunos cambios no se pudieron guardar: ¿está lleno el disco? Siguen cifrados en memoria y entrarán cuando vuelvas a desbloquear. Hazlo antes de reiniciar.",
-  "notify.editsLost": "Algunos cambios no se pudieron guardar al bloquear el cajón."
+  "notify.editsKept": "Algunos archivos no se pudieron guardar: ¿está lleno el disco? Siguen cifrados en memoria y entrarán cuando vuelvas a desbloquear. Hazlo antes de reiniciar.",
+  "notify.lockPartial": "El cajón NO está del todo bloqueado: algunos archivos no se pudieron guardar ni cifrar y siguen descifrados en memoria. Libera espacio y vuelve a desbloquear para guardarlos, antes de reiniciar.",
+  "notify.lockFailed": "El cajón no se pudo bloquear. Ejecuta «oma-gami lock» en una terminal para ver por qué."
 }
