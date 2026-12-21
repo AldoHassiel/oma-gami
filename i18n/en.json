@@ -46,7 +46,7 @@
   "passwd.save": "Change",
   "passwd.done": "Drawer password changed",
   "menu.flapWindows": "Fold: show windows",
-  "notify.kept": "Some originals are still in place: they changed or could not be deleted.",
+  "notify.kept": "Some originals are still in place: they changed, could not be deleted, or an app may be writing to them.",
   "notify.notStored": "Could not store it. The original was not touched.",
   "menu.deleteSure": "Delete for good?",
   "notify.partly": "Some could not be stored and are still where they were. The rest went in.",

@@ -46,7 +46,7 @@
   "passwd.save": "Cambiar",
   "passwd.done": "Contraseña del cajón cambiada",
   "menu.flapWindows": "Pliegue: mostrar ventanas",
-  "notify.kept": "Algunos originales siguen en su sitio: cambiaron o no se pudieron borrar.",
+  "notify.kept": "Algunos originales siguen en su sitio: cambiaron, no se pudieron borrar o puede que una aplicación esté escribiendo en ellos.",
   "notify.notStored": "No se pudo guardar. El original no se ha tocado.",
   "menu.deleteSure": "¿Borrar para siempre?",
   "notify.partly": "Algunos no se pudieron guardar y siguen donde estaban. El resto ya está dentro.",

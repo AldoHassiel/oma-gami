@@ -108,6 +108,7 @@ oma-gami passwd                   # change the password
   ```lua
   vim.cmd("autocmd BufReadPre,BufNewFile /run/user/*/.ogm/open/* setlocal noswapfile noundofile")
   ```
+- A file is deleted only when the system confirms that no app is writing to it. Where it cannot tell, as on some network folders or with files of another user, the original stays where it was and you are told, so you can delete it yourself.
 - Locking finishes or changes nothing. A file leaves memory only once it is safely in the drawer; if one cannot be stored, because the disk is full, say, the drawer stays unlocked with everything in place, tells you and keeps trying.
 - What you save in an open file goes into the drawer within a few seconds. Text you have not saved is only in the app, and is lost if you log out or the computer turns off.
 - It has had no independent audit. Keep a backup of anything you cannot lose.

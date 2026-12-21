@@ -644,6 +644,30 @@ class CliTest(unittest.TestCase):
             app.write(" two")
         self.assertEqual(self.read(path), "one two")
 
+    def test_nothing_is_deleted_if_writers_cannot_be_ruled_out(self):
+        """Some filesystems, and files of other users, give no answer."""
+        path = self.write(os.path.join(self.tmp, "home", "a.txt"), "original")
+        with self.backend() as mod:
+            mod.no_writers = lambda fd: None
+            self.assertIn("still in place", self.put_racing(mod, path))
+        self.assertEqual(self.read(path), "original")
+        self.assertEqual(os.listdir(os.path.dirname(path)), ["a.txt"])
+        self.unlock()
+        item = self.items()["a.txt"]["id"]
+        self.assertEqual(self.read(self.path_of(item)), "original", "and it was stored")
+
+        opened = self.path_of(item)
+        self.write(opened, "edit")
+        for command in (["lock"], ["lock", "--anyway"]):
+            with self.backend() as mod, contextlib.redirect_stderr(io.StringIO()) as err:
+                mod.no_writers = lambda fd: None
+                self.assertEqual(mod.main(command), 2)
+            self.assertIn("cannot be ruled out", err.getvalue())
+            self.assert_unlocked()
+            self.assertEqual(self.read(opened), "edit", "under its own name")
+        self.cli("lock")
+        self.assertEqual(self.texts(), ["edit"])
+
     def test_deleting_or_restoring_leaves_files_beside_alone(self):
         for command in ("delete", "restore"):
             item = self.put_text("a.txt", "a")

@@ -130,6 +130,8 @@ MSG = {
              "Sigue sin bloquear: una aplicación tiene abierto esto: %s. Ciérralo ahí y vuelve a bloquear."),
     "writing": ("Still unlocked: an app is holding %s open to write to it. Close it there; locking now could lose what it writes.",
                 "Sigue sin bloquear: una aplicación tiene %s abierto para escribir. Ciérralo ahí; bloquear ahora podría perder lo que escriba."),
+    "unsure": ("Still unlocked: it cannot be ruled out that an app is writing to %s, so it was not removed.",
+               "Sigue sin bloquear: no se puede descartar que una aplicación esté escribiendo en %s, así que no se ha quitado."),
     "in_use": ("An app has %s open. Close it there first; nothing was taken out.",
                "Una aplicación tiene %s abierto. Ciérralo ahí primero; no se ha sacado nada."),
     "stray": ("There are decrypted files left in %s, and the drawer is locked. Unlock it to store them.",
@@ -140,8 +142,8 @@ MSG = {
                    "No se pudo bloquear el cajón. Cierra los archivos que tengas abiertos y prueba otra vez; no se ha quitado nada."),
     "moving": ("%s changed while it was being stored. Nothing was removed; try again.",
                "%s cambió mientras se guardaba. No se ha borrado nada; prueba otra vez."),
-    "kept": ("Stored, but %s is still in place: it changed or could not be deleted.",
-             "Guardado, pero %s sigue en su sitio: cambió o no se pudo borrar."),
+    "kept": ("Stored, but %s is still in place: it changed, could not be deleted, or it cannot be ruled out that an app is writing to it. Check it and delete it yourself.",
+             "Guardado, pero %s sigue en su sitio: cambió, no se pudo borrar o no se puede descartar que una aplicación esté escribiendo en él. Compruébalo y bórralo tú."),
     "changed": ("Password changed.", "Contraseña cambiada."),
     "get_age": ("oma-gami encrypts with age, which is not installed. Installing it (asks for sudo)…",
                 "oma-gami cifra con age, que no está instalado. Instalándolo (pide sudo)…"),
@@ -600,8 +602,9 @@ def identity(st):
 
 def no_writers(fd):
     """Whether nobody has the file of this read-only descriptor open for
-    writing, or mapped: True, False, or None where the filesystem cannot tell.
-    The kernel grants a read lease only when that is so."""
+    writing, or mapped: True, False, or None if there is no telling (some
+    filesystems, and files of other users). The kernel grants a read lease
+    only when that is so. Only True is good enough to delete a file."""
     try:
         fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
         fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
@@ -687,7 +690,7 @@ def remove_exact(path, seen):
         fd = os.open(aside, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             # In this order: with no writers left, what it is now is final.
-            if no_writers(fd) is not False and identity(os.fstat(fd)) == identity(seen):
+            if no_writers(fd) is True and identity(os.fstat(fd)) == identity(seen):
                 os.unlink(aside)
                 return True
         finally:
@@ -1581,10 +1584,13 @@ def store_opened(folder):
     return stored
 
 
-def no_writers_or_busy(fh):
-    if no_writers(fh.fileno()) is False:
-        name = os.path.basename(fh.name)
+def require_no_writers(fh):
+    name = os.path.basename(fh.name)
+    free = no_writers(fh.fileno())
+    if free is False:
         raise Busy(t("writing", name), [name])
+    if free is not True:
+        raise Fail(t("unsure", name))
 
 
 def wipe_exact(path, sha):
@@ -1592,7 +1598,7 @@ def wipe_exact(path, sha):
     the drawer has."""
     with open(path, "rb") as fh:
         # In this order: with no writers left, what it is now is final.
-        no_writers_or_busy(fh)
+        require_no_writers(fh)
         if sha_of(fh.fileno()) != sha:
             raise Fail(t("moving", os.path.basename(path)))
         wipe_file(path)
@@ -1643,7 +1649,7 @@ def lock_all(anyway):
         for path in opened_files(closing):
             os.chmod(path, 0o600)
             with open(path, "rb") as fh:
-                no_writers_or_busy(fh)
+                require_no_writers(fh)
         for path, sha in store_opened(closing).items():
             wipe_exact(path, sha)
         prune(closing)

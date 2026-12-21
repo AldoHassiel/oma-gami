@@ -108,6 +108,7 @@ oma-gami passwd                   # cambiar la contraseña
   ```lua
   vim.cmd("autocmd BufReadPre,BufNewFile /run/user/*/.ogm/open/* setlocal noswapfile noundofile")
   ```
+- Un archivo solo se borra cuando el sistema confirma que ninguna aplicación está escribiendo en él. Donde no puede saberlo, como en algunas carpetas de red o con archivos de otro usuario, el original se queda en su sitio y se te avisa, para que lo borres tú.
 - El bloqueo termina entero o no cambia nada. Un archivo solo sale de la memoria cuando ya está a salvo en el cajón; si alguno no se puede guardar, por ejemplo porque el disco está lleno, el cajón sigue desbloqueado con todo en su sitio, te avisa y lo sigue intentando.
 - Lo que guardas en un archivo abierto entra en el cajón en unos segundos. El texto que no has guardado solo está en la aplicación, y se pierde si cierras la sesión o se apaga el equipo.
 - No ha pasado una auditoría independiente. Ten una copia de seguridad de lo que no puedas perder.
