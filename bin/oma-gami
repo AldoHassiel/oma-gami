@@ -23,6 +23,7 @@ password refused, 6 locked with edits kept aside (see `rescue`).
 
 import contextlib
 import datetime as dt
+import errno
 import fcntl
 import importlib
 import json
@@ -443,6 +444,30 @@ def fsync_dir(path):
         os.close(fd)
 
 
+def durable_dirs(path):
+    """Make a folder and whatever is missing above it, so that a power cut
+    cannot take it away: an entry is safe only once the folder holding it is
+    synced, and so on up to the root of the filesystem."""
+    path = os.path.abspath(path)
+    made = []
+    while not os.path.isdir(path):
+        made.append(path)
+        path = os.path.dirname(path)
+    for folder in reversed(made):
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(folder)
+        fsync_dir(os.path.dirname(folder))
+    # What was already there may have been made a moment ago by someone else.
+    # A folder above that we cannot read is not one that anyone just made here.
+    device = os.stat(path).st_dev
+    while path != "/":
+        path = os.path.dirname(path)
+        if os.stat(path).st_dev != device:
+            break
+        with contextlib.suppress(PermissionError):
+            fsync_dir(path)
+
+
 def commit_store():
     """Make the names of what was just stored durable; the contents already are."""
     for path in (p_store("d"), p_store("i"), store_dir()):
@@ -466,7 +491,7 @@ def decrypt_bytes(path):
     return proc.stdout
 
 
-def decrypt_to(path, dest, size, replace=True):
+def decrypt_to(path, dest, size, replace=True, meta=None):
     """Decrypt a blob to dest, whole or not at all. With replace=False it
     never takes the place of a file that is already there: it returns the
     free name it used instead."""
@@ -487,6 +512,11 @@ def decrypt_to(path, dest, size, replace=True):
             if proc.wait() != 0 or left > 0:
                 raise Fail("age failed to decrypt")
             out.flush()
+            with contextlib.suppress(OSError):  # not every filesystem keeps these
+                if meta and "mode" in meta:
+                    os.fchmod(out.fileno(), meta["mode"] & 0o777)
+                if meta and "mtime" in meta:
+                    os.utime(out.fileno(), ns=(meta["mtime"], meta["mtime"]))
             os.fsync(out.fileno())
         if replace:
             os.replace(tmp, dest)
@@ -501,19 +531,34 @@ def decrypt_to(path, dest, size, replace=True):
     return dest
 
 
+def rename_noreplace(source, dest):
+    """Rename in one step that fails, with FileExistsError, if dest is taken."""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    at_fdcwd, noreplace = -100, 1
+    if libc.renameat2(at_fdcwd, os.fsencode(source), at_fdcwd, os.fsencode(dest), noreplace) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), dest)
+
+
 def rename_free(source, dest):
-    """Rename to dest, or to "dest (2)"… if it is taken, never over a file."""
+    """Rename to dest, or to "dest (2)"… if it is taken, never over a file.
+
+    Where the filesystem has no way to promise that, it fails and source
+    stays as it was.
+    """
     while True:
         target = unique_path(dest)
         try:
-            os.link(source, target, follow_symlinks=False)
+            try:
+                rename_noreplace(source, target)
+            except OSError as error:
+                if error.errno not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+                    raise
+                os.link(source, target, follow_symlinks=False)
+                os.unlink(source)
         except FileExistsError:
             continue
-        except OSError:
-            # No hard links here (a FAT stick): the check above has to do.
-            os.rename(source, target)
-            return target
-        os.unlink(source)
         return target
 
 
@@ -966,6 +1011,11 @@ def offer_key():
         return
     if HYPR_LINE in config:
         return
+    extra = home(".config", "hypr", "oma-gami.lua")
+    if os.path.lexists(extra):
+        with open(extra) as fh:
+            if fh.readline().strip() != HYPR_MARK:
+                return  # not ours: leave it alone
     try:
         binds = json.loads(subprocess.run(["hyprctl", "binds", "-j"], capture_output=True, text=True, timeout=5).stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -975,7 +1025,7 @@ def offer_key():
     print()
     if not confirm(t("ask_key")):
         return
-    with open(home(".config", "hypr", "oma-gami.lua"), "w") as fh:
+    with open(extra, "w") as fh:
         fh.write(HYPR_MARK + "\n"
                  "-- Screenshot of a region straight into the encrypted drawer.\n"
                  'o.bind("SUPER + ALT + PRINT", "Screenshot to drawer", "%s capture")\n'
@@ -1162,7 +1212,7 @@ def make_key(first):
             raise Fail("age-keygen failed")
         pub = subprocess.check_output([age_bin("age-keygen"), "-y", identity]).decode().strip()
         for sub in ("d", "i"):
-            os.makedirs(p_store(sub), mode=0o700, exist_ok=True)
+            durable_dirs(p_store(sub))
         set_password(identity, first)
         write_durable(p_store("pub"), (pub + "\n").encode())
 
@@ -1783,20 +1833,16 @@ def restore_one(index, item_id, dest):
         target = origin
     else:
         target = os.path.join(os.path.expanduser("~/Downloads"), safe_name(meta["name"]))
-    os.makedirs(os.path.dirname(target), exist_ok=True)
+    target = os.path.abspath(target)
+    durable_dirs(os.path.dirname(target))
     if meta.get("kind") == "folder":
         target = unique_path(target)
-        os.makedirs(target)
+        os.mkdir(target)
         fsync_dir(os.path.dirname(target))
         for child in children(index, item_id):
             restore_one(index, child["id"], target)
     else:
-        target = decrypt_to(blob_of(meta), target, meta["size"], replace=False)
-        with contextlib.suppress(OSError):  # not every filesystem keeps these
-            if "mode" in meta:
-                os.chmod(target, meta["mode"] & 0o777)
-            if "mtime" in meta:
-                os.utime(target, ns=(meta["mtime"], meta["mtime"]))
+        target = decrypt_to(blob_of(meta), target, meta["size"], replace=False, meta=meta)
         fsync_dir(os.path.dirname(target))
     # Only now, with the file safely out, does the drawer let go of it.
     remove_item(meta)

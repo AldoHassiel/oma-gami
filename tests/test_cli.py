@@ -431,6 +431,89 @@ class CliTest(unittest.TestCase):
         self.assertEqual(self.read(path), "a")
         self.assertEqual(self.blobs(), [])
 
+    def restore_racing(self, prepare):
+        """Restore a.txt while someone else takes its name after the check."""
+        path = self.write(os.path.join(self.tmp, "home", "a.txt"), "mine")
+        self.cli("put", path)
+        self.unlock()
+        item = self.items()["a.txt"]["id"]
+        with self.backend() as mod:
+            free = mod.unique_path
+            raced = []
+            def racing(name):
+                target = free(name)
+                if not raced:
+                    raced.append(self.write(target, "theirs"))
+                return target
+            mod.unique_path = racing
+            undo = prepare(mod)
+            try:
+                with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                    code = mod.main(["restore", item])
+            finally:
+                undo()
+        self.assertEqual(self.read(path), "theirs")
+        self.assertEqual([n for n in os.listdir(os.path.dirname(path)) if n.startswith(".oma-gami")], [])
+        return code, os.path.join(self.tmp, "home", "a (2).txt")
+
+    def test_restore_race_never_replaces(self):
+        import errno
+        def native(mod):
+            return lambda: None
+        def by_link(mod):
+            def refuse(*args):
+                raise OSError(errno.EINVAL, "no such flag here")
+            mod.rename_noreplace = refuse
+            return lambda: None
+        for way in (native, by_link):
+            code, second = self.restore_racing(way)
+            self.assertEqual(code, 0)
+            self.assertEqual(self.read(second), "mine", way.__name__)
+            os.unlink(second)
+
+    def test_restore_fails_where_replacing_cannot_be_ruled_out(self):
+        import errno
+        def neither(mod):
+            def refuse(*args, **kw):
+                raise OSError(errno.EINVAL, "not on this filesystem")
+            link, mod.rename_noreplace, os.link = os.link, refuse, refuse
+            return lambda: setattr(os, "link", link)
+        code, second = self.restore_racing(neither)
+        self.assertEqual(code, 2)
+        self.assertFalse(os.path.exists(second))
+        self.assertIn("a.txt", self.items(), "still in the drawer")
+
+    def test_restore_syncs_every_folder_before_the_drawer_lets_go(self):
+        base = os.path.join(self.tmp, "home")
+        path = self.write(os.path.join(base, "one", "two", "three", "a.txt"), "a")
+        self.cli("put", path)
+        shutil.rmtree(os.path.join(base, "one"))
+        self.unlock()
+        item = self.items()["a.txt"]["id"]
+        events = []
+        with self.backend() as mod:
+            fsync, remove = os.fsync, mod.remove_item
+            def spy(fd):
+                events.append(os.readlink("/proc/self/fd/%d" % fd))
+                fsync(fd)
+            mod.remove_item = lambda meta: (events.append("let go"), remove(meta))
+            os.fsync = spy
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(mod.main(["restore", item]), 0)
+            finally:
+                os.fsync = fsync
+        before = events[:events.index("let go")]
+        for folder in (base, base + "/one", base + "/one/two", base + "/one/two/three"):
+            self.assertIn(folder, before)
+        self.assertEqual(before[-1], base + "/one/two/three", "last, with the file's own name in it")
+
+    def test_screenshot_key_leaves_a_file_of_the_users_alone(self):
+        self.fake_system()
+        extra = self.write(os.path.join(self.tmp, "home", ".config", "hypr", "oma-gami.lua"), "-- mine\n")
+        self.on_terminal(["setup"], [("Move it to the bottom?", "n")])
+        self.assertEqual(self.read(extra), "-- mine\n")
+
     def setup_store(self):
         # `setup` asks twice on the terminal; drive its pieces instead.
         old = dict(os.environ)
