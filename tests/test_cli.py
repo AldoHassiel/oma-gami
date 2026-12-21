@@ -418,7 +418,7 @@ class CliTest(unittest.TestCase):
     def test_nothing_is_deleted_when_nothing_works(self):
         self.opened_with_work()
         def everything(mod):
-            for name in ("encrypt_stream", "load_index", "store_opened"):
+            for name in ("encrypt_stream", "load_index"):
                 setattr(mod, name, self.full)
             mod.p_rescue = lambda *parts: os.path.join("/proc/nowhere", *parts)
         self.lock_failing(everything, 7)
@@ -430,21 +430,180 @@ class CliTest(unittest.TestCase):
         texts = sorted(self.read(self.path_of(m["id"])) for m in json.loads(self.cli("list", "--json").stdout))
         self.assertEqual(texts, ["old", "secret edit", "secret new", "secret other"])
 
-    def test_file_changed_right_before_the_wipe_survives(self):
-        item = self.opened_with_work()
-        path = os.path.join(self.run_dir(), "open", item, "new.txt")
-        with self.backend() as mod:
-            store = mod.store_opened
-            def racing(index):
-                safe = store(index)
-                self.write(path, "newer still")
-                return safe
-            mod.store_opened = racing
-            with contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(mod.main(["lock"]), 6)
+    def texts(self):
         self.unlock()
-        texts = [self.read(self.path_of(m["id"])) for m in json.loads(self.cli("list", "--json").stdout)]
-        self.assertIn("newer still", texts)
+        return sorted(self.read(self.path_of(m["id"])) for m in json.loads(self.cli("list", "--json").stdout))
+
+    def lock_racing(self, step, act, before=True, times=1):
+        """Lock, acting as an editor right before or after a step of it."""
+        with self.backend() as mod:
+            real = getattr(mod, step)
+            left = [times]
+            def racing(*args, **kw):
+                mine = left[0] > 0
+                left[0] -= 1
+                if mine and before:
+                    act(*args)
+                result = real(*args, **kw)
+                if mine and not before:
+                    act(*args)
+                return result
+            setattr(mod, step, racing)
+            with contextlib.redirect_stderr(io.StringIO()):
+                return mod.main(["lock"])
+
+    def test_editor_saving_at_any_step_of_the_lock(self):
+        """Both ways editors save: over the same file, and by renaming a new
+        one onto it."""
+        def in_place(path):
+            self.write(path, "newest")
+        def by_rename(path):
+            os.replace(self.write(os.path.join(self.tmp, "home", "tmp"), "newest"), path)
+        steps = [("claim", True), ("claim", False), ("settle", True), ("no_writers", True), ("sha_of", True),
+                 ("sha_of", False), ("sync_one", True), ("sync_one", False), ("wipe_file", False), ("prune", True)]
+        for save in (in_place, by_rename):
+            for step, before in steps:
+                with self.subTest(save=save.__name__, step=step, before=before):
+                    item = self.put_text("a.txt", "old")
+                    self.unlock()
+                    path = self.path_of(item)
+                    self.write(path, "edit")
+                    def act(*args):
+                        with contextlib.suppress(FileNotFoundError):
+                            if os.path.isdir(os.path.dirname(path)):
+                                save(path)
+                                saved.append(1)
+                    saved = []
+                    self.lock_racing(step, act, before)
+                    self.assertTrue(saved)
+                    texts = self.texts()
+                    self.assertIn("newest", texts)
+                    self.assertFalse(os.path.exists(os.path.join(self.run_dir() + ".unsaved")))
+                    self.cli("delete", *[m["id"] for m in json.loads(self.cli("list", "--json").stdout)])
+                    self.cli("lock")
+
+    def wait_for(self, check):
+        import time
+        end = time.time() + 15
+        while time.time() < end:
+            if check():
+                return
+            time.sleep(0.1)
+        self.fail("never happened")
+
+    def test_app_that_keeps_the_file_open_and_saves_after_the_lock(self):
+        aside = self.run_dir() + ".unsaved"
+        for touch in (True, False):
+            item = self.put_text("a.txt", "old")
+            self.unlock()
+            path = self.path_of(item)
+            with open(path, "r+") as app:
+                self.cli("lock")
+                self.assertEqual(self.memory(), {}, "no decrypted file has a name any more")
+                if touch:
+                    app.write("saved late")
+            if touch:
+                self.wait_for(lambda: os.path.isdir(aside) and [
+                    1 for _, _, files in os.walk(aside) if "meta" in files])
+                self.assertFalse([d for d in self.memory().values() if b"late" in d], "encrypted only")
+            self.assertEqual(self.texts(), ["saved late" if touch else "old"])
+            self.assertEqual(list(self.items()), ["a.txt"])
+            self.cli("delete", item)
+            self.cli("lock")
+
+    def test_app_with_a_new_file_or_a_restored_one_still_open(self):
+        aside = self.run_dir() + ".unsaved"
+        def saved_late():
+            return [1 for _, _, files in os.walk(aside) if "meta" in files]
+        item = self.put_text("a.txt", "old")
+        self.unlock()
+        new = self.write(os.path.join(os.path.dirname(self.path_of(item)), "new.txt"), "")
+        with open(new, "w") as app:
+            blobs = os.path.join(self.env["OMA_GAMI_STORE"], "d")
+            os.chmod(blobs, 0o500)
+            self.assertEqual(self.cli("lock", check=False).returncode, 6)
+            os.chmod(blobs, 0o700)
+            app.write("new, saved late")
+        self.wait_for(lambda: len(saved_late()) == 2)
+        self.assertEqual(self.texts(), ["", "new, saved late", "old"])
+        with open(self.path_of(item), "w") as app:
+            self.cli("restore", item)
+            app.write("restored, saved late")
+        self.wait_for(saved_late)
+        self.cli("lock", check=False)
+        self.assertIn("restored, saved late", self.texts())
+
+    def test_app_halfway_through_a_save_is_waited_for(self):
+        import threading
+        item = self.put_text("a.txt", "old")
+        self.unlock()
+        app = open(self.path_of(item), "w")
+        app.write("first half, ")
+        app.flush()
+        def finish():
+            app.write("second half")
+            app.close()
+        timer = threading.Timer(0.5, finish)
+        timer.start()
+        self.cli("lock")
+        timer.join()
+        self.assertEqual(self.texts(), ["first half, second half"])
+        self.assertEqual(len(self.blobs()), 2)
+
+    def test_app_saving_while_kept_files_are_recovered(self):
+        item = self.put_text("a.txt", "old")
+        self.unlock()
+        self.write(self.path_of(item), "edit")
+        self.lock_failing(lambda mod: setattr(mod, "encrypt_stream", self.full), 7)
+        kept = [p for p in self.memory() if p.endswith("a.txt")][0]
+        app = open(kept, "r+")
+        self.unlock()
+        app.write("edit saved late")
+        app.close()
+        aside = self.run_dir() + ".unsaved"
+        self.wait_for(lambda: [1 for _, _, files in os.walk(aside) if "meta" in files])
+        self.cli("lock", check=False)
+        self.assertEqual(self.texts(), ["edit saved late"])
+
+    def test_edit_saved_while_it_is_being_restored(self):
+        path = self.write(os.path.join(self.tmp, "home", "a.txt"), "old")
+        self.cli("put", path)
+        self.unlock()
+        item = self.items()["a.txt"]["id"]
+        opened = self.path_of(item)
+        with self.backend() as mod, contextlib.redirect_stdout(io.StringIO()):
+            real = mod.let_go
+            mod.let_go = lambda meta: (self.write(opened, "newest"), real(meta))
+            self.assertEqual(mod.main(["restore", item]), 0)
+        self.assertEqual(self.read(path), "old")
+        self.assertEqual(self.texts(), ["newest"])
+
+    def test_killed_at_any_step_of_the_lock(self):
+        for step in ("claim", "settle", "sync_one", "write_meta", "commit_store", "wipe_file", "prune"):
+            for after in (0, 1):
+                with self.subTest(step=step, after=after):
+                    item = self.put_text("a.txt", "old")
+                    self.unlock()
+                    path = self.path_of(item)
+                    self.write(path, "edit")
+                    self.write(os.path.join(os.path.dirname(path), "new.txt"), "new")
+                    pid = os.fork()
+                    if pid == 0:
+                        self.lock_racing(step, lambda *a: os._exit(9), before=not after)
+                        os._exit(0)
+                    os.waitpid(pid, 0)
+                    self.cli("lock", check=False)
+                    texts = self.texts()
+                    self.assertTrue({"edit", "new"} <= set(texts), texts)
+                    self.cli("delete", *[m["id"] for m in json.loads(self.cli("list", "--json").stdout)])
+                    self.cli("lock")
+
+    def test_original_still_open_for_writing_is_kept(self):
+        path = self.write(os.path.join(self.tmp, "home", "log.txt"), "one")
+        with open(path, "a") as app:
+            self.assertIn("still in place", self.cli("put", path).stderr)
+            app.write(" two")
+        self.assertEqual(self.read(path), "one two")
 
     def test_version_kept_aside_never_replaces_a_later_one(self):
         item = self.put_text("a.txt", "old")

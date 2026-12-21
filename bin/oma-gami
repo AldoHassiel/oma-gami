@@ -209,6 +209,7 @@ def inside(path, folder):
 
 
 _session_depth = 0
+_session_fd = -1
 
 
 @contextlib.contextmanager
@@ -219,7 +220,7 @@ def session(timeout=None):
     key or a decrypted file back after the wipe. With a timeout it goes on
     without the lock when that runs out: locking cannot wait for ever.
     """
-    global _session_depth
+    global _session_depth, _session_fd
     if _session_depth:
         yield
         return
@@ -238,6 +239,7 @@ def session(timeout=None):
                         break
                     time.sleep(0.05)
         _session_depth += 1
+        _session_fd = fd
         try:
             yield
         finally:
@@ -583,6 +585,43 @@ def identity(st):
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
+def no_writers(fd):
+    """Whether nobody has the file of this read-only descriptor open for
+    writing, or mapped: True, False, or None where the filesystem cannot tell.
+    The kernel grants a read lease only when that is so."""
+    try:
+        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+        return True
+    except BlockingIOError:
+        return False
+    except OSError:
+        return None
+
+
+class Hashed:
+    """What a descriptor holds, from its start, and the hash of what was read."""
+
+    def __init__(self, fd):
+        self.fd, self.at, self.digest = fd, 0, hashlib.sha256()
+
+    def read(self, count):
+        data = os.pread(self.fd, count, self.at)
+        self.at += len(data)
+        self.digest.update(data)
+        return data
+
+    def sha(self):
+        return self.digest.hexdigest()
+
+
+def sha_of(fd):
+    source = Hashed(fd)
+    while source.read(CHUNK):
+        pass
+    return source.sha()
+
+
 def store_file(path, name, pad, parent, stored, originals, follow=False, own=False):
     """Store one file, noting exactly which file was read, for remove_exact."""
     flags = os.O_RDONLY | os.O_NONBLOCK | (0 if follow else os.O_NOFOLLOW)
@@ -621,6 +660,8 @@ def remove_exact(path, seen):
     Between looking at a name and unlinking it, another file may take it. So
     it is first renamed aside, which picks up whatever is there now; it is
     deleted only if it is the very file that was read, and put back if not.
+    With the name out of reach, only someone who already had it open can still
+    write to it: then it is put back too.
     """
     try:
         if identity(os.lstat(path)) != identity(seen):
@@ -630,9 +671,14 @@ def remove_exact(path, seen):
     except OSError:
         return False
     try:
-        if identity(os.lstat(aside)) == identity(seen):
-            os.unlink(aside)
-            return True
+        fd = os.open(aside, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            # In this order: with no writers left, what it is now is final.
+            if no_writers(fd) is not False and identity(os.fstat(fd)) == identity(seen):
+                os.unlink(aside)
+                return True
+        finally:
+            os.close(fd)
     except OSError:
         pass
     try:
@@ -1292,17 +1338,27 @@ def cmd_unlock(args):
 # ------------------------------------------------- locking without losing
 #
 # Anything under `open` may be the only copy of something: an edit, or a file
-# an app saved there under whatever name. So locking deletes a file only when
-# that very version of it is known to be in the store. The rest is kept, in
-# this order: encrypted in memory; decrypted in memory, moved out of the way;
-# decrypted where it was. The last two are a lock that failed, and say so.
+# an app saved there under whatever name. An app may also be saving it at this
+# very moment. So a file is never judged by its name and then deleted by it:
 #
-#   <runtime>.unsaved/<entry>.<item>.<base>/meta, data   encrypted
-#   <runtime>.unsaved/<entry>.<item>.<base>/plain/<name> as it was
+#   1. `claim` renames it into an entry of its own, where nobody can open it by
+#      name. A save that comes later makes a new file, which is claimed next.
+#   2. `settle` stores what that file holds, read from its descriptor, and
+#      deletes it once the store has exactly that: in the drawer or, failing
+#      that, encrypted in the entry. Failing both it stays, decrypted, and the
+#      lock says that it failed.
+#   3. If an app still has it open for writing, `watch` keeps hold of it until
+#      the app is done, and keeps aside whatever it wrote after that.
+#
+# An entry is valid at every step, so being killed halfway loses nothing:
+#
+#   <runtime>.unsaved/<entry>.<item>.<base>/plain/<name>  as it was
+#   <runtime>.unsaved/<entry>.<item>.<base>/meta, data    encrypted
 #
 # item and base are the item it is an edit of and the blob that edit started
-# from, or nothing for a new file.
+# from, or nothing for a new file. `recover` stores them on the next unlock.
 
+SHUT = ".shut"
 OWN_TEMP = re.compile(r"\.oma-gami-[a-z2-7]{20}")
 
 
@@ -1336,78 +1392,135 @@ def opened_files():
 
 def item_of(path):
     """The id of the item a file in `open` is the opened copy of, or is beside."""
-    return os.path.relpath(path, p_run("open")).split(os.sep)[0]
+    return os.path.relpath(path, p_run("open")).split(os.sep)[0].removesuffix(SHUT)
 
 
-def store_opened(index):
-    """Put into the store whatever in `open` is not there yet. Returns what is
-    now safe, as {path: stamp of the version stored}."""
-    safe = {}
-    new = {}  # files that became items of their own, in case they change again
-    for _ in range(3):  # again while something is still being saved
-        pending = False
-        for path in list(opened_files()):
+def entry_name(item_id="", base=""):
+    return "%s.%s.%s" % (new_id(), item_id, base)
+
+
+def claim(path, item_id="", base=""):
+    """Move a file into an entry of its own. Returns the entry."""
+    entry = p_rescue(entry_name(item_id, base))
+    plain = os.path.join(entry, "plain")
+    os.makedirs(plain, mode=0o700)
+    try:
+        os.rename(path, os.path.join(plain, os.path.basename(path)))
+    except BaseException:
+        os.rmdir(plain)
+        os.rmdir(entry)
+        raise
+    return entry
+
+
+def write_aside(entry, source, name, meta, parent):
+    """Encrypt what source holds into an entry. The metadata goes last: with
+    it, the entry is whole."""
+    size, head = encrypt_stream(source, os.path.join(entry, "data"))
+    stored = edited_meta(meta or new_meta(name, parent), "", size, head)
+    encrypt_bytes(json.dumps(stored).encode(), os.path.join(entry, "meta"))
+
+
+def settle(entry, known, meta, parent, patience, watched):
+    """Store the file of a claimed entry and delete it. known is the hash of
+    what the store already has of it, meta the item it is an edit of. Returns
+    that item as it is now. Files still open for writing go to `watched`."""
+    plain = os.path.join(entry, "plain")
+    name = os.listdir(plain)[0]
+    path = os.path.join(plain, name)
+    os.chmod(path, 0o600)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        # Someone in the middle of a save is about to finish it.
+        while no_writers(fd) is False and time.monotonic() < patience:
+            time.sleep(0.05)
+        for _ in range(3):
+            # Asked before reading: if there are none, what is read is final.
+            busy = no_writers(fd) is False
+            if sha_of(fd) == known:
+                break
+            source = Hashed(fd)
             try:
-                stamp = stamp_of(path)
-                if safe.get(path) == stamp:
-                    continue
-                item_id = item_of(path)
-                meta = index.get(item_id)
-                is_copy = os.path.dirname(path) == p_run("open", item_id) and (
-                    meta is None or os.path.basename(path) == safe_name(meta["name"]))
-                if is_copy and stamp == read_stamp(item_id):
-                    safe[path] = stamp
-                    continue
-                pending = True
-                if path in new:
-                    new[path] = sync_one(new[path]["id"], new[path], path)
-                elif is_copy and meta:
-                    index[item_id] = sync_one(item_id, meta, path)
+                if meta:
+                    meta = sync_one(meta["id"], meta, source)
                 else:
-                    with open(path, "rb") as fh:
-                        new[path] = put_stream(fh, os.path.basename(path), "drawer", "created",
-                                               parent=(meta or {}).get("parent", ""))
+                    meta = put_stream(source, name, "drawer", "created", parent=parent)
                     commit_store()
-                safe[path] = stamp
-            except FileNotFoundError:
-                if os.path.lexists(path):
-                    print("oma-gami: could not save %s" % item_of(path), file=sys.stderr)
             except (Fail, OSError, ValueError, KeyError) as error:
-                print("oma-gami: could not save %s: %s" % (item_of(path), error), file=sys.stderr)
-        if not pending:
-            break
-    return safe
+                print("oma-gami: could not save a file: %s" % error, file=sys.stderr)
+                try:
+                    source = Hashed(fd)
+                    write_aside(entry, source, name, meta, parent)
+                except (Fail, OSError, ValueError) as error:
+                    print("oma-gami: could not encrypt it either: %s" % error, file=sys.stderr)
+                    return meta
+            known = source.sha()
+        else:
+            if not busy and sha_of(fd) != known:
+                return meta
+        if busy:
+            # Not overwritten: it is still in use, and `watch` compares it
+            # with the version stored once it no longer is.
+            watched.append((os.dup(fd), known, name, meta, parent))
+            os.unlink(path)
+        else:
+            wipe_file(path)
+    finally:
+        os.close(fd)
+    os.rmdir(plain)
+    if not os.path.exists(os.path.join(entry, "meta")):
+        shutil.rmtree(entry)
+    return meta
 
 
-def preserve(path, index):
-    """Keep aside a file that could not go into the store."""
-    item_id = item_of(path)
-    meta = index.get(item_id)
-    edit = meta and os.path.dirname(path) == p_run("open", item_id) and os.path.basename(path) == safe_name(meta["name"])
-    of = "%s.%s" % (item_id, meta.get("blob") or item_id) if edit else "."
-    entry = p_rescue("%s.%s" % (new_id(), of))
-    try:
-        os.makedirs(entry, mode=0o700)
-        stamp = stamp_of(path)
-        with open(path, "rb") as fh:
-            size, head = encrypt_stream(fh, os.path.join(entry, "data"))
-        stored = edited_meta(meta if edit else new_meta(os.path.basename(path), (meta or {}).get("parent", "")),
-                             "", size, head)
-        encrypt_bytes(json.dumps(stored).encode(), os.path.join(entry, "meta"))
-        if stamp_of(path) != stamp:
-            raise Fail("it changed meanwhile")
-        wipe_file(path)
+def watch(watched):
+    """Leave a process behind that waits for the apps still writing to files
+    that are gone, and keeps aside what they wrote since. It needs no key."""
+    if not watched:
         return
-    except (Fail, OSError, ValueError) as error:
-        print("oma-gami: could not encrypt %s: %s" % (item_id, error), file=sys.stderr)
-    # Moving it takes no space.
+    pid = os.fork()
+    if pid:
+        os.waitpid(pid, 0)
+        for item in watched:
+            os.close(item[0])
+        return
     try:
-        for name in ("data", "meta"):
-            _unlink(os.path.join(entry, name))
-        os.makedirs(os.path.join(entry, "plain"), mode=0o700, exist_ok=True)
-        os.rename(path, os.path.join(entry, "plain", os.path.basename(path)))
-    except OSError as error:
-        print("oma-gami: could not move %s aside: %s" % (item_id, error), file=sys.stderr)
+        os.setsid()
+        if os.fork():
+            os._exit(0)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+        global _session_depth
+        if _session_depth:
+            os.close(_session_fd)  # the lock is the parent's
+            _session_depth = 0
+        os.umask(0o077)
+        os.chdir("/")
+        while watched and os.path.isfile(p_store("pub")):
+            time.sleep(0.5)
+            for item in list(watched):
+                fd, known, name, meta, parent = item
+                if no_writers(fd) is False:
+                    continue
+                try:
+                    if sha_of(fd) != known:
+                        with session():
+                            entry = p_rescue(entry_name(meta["id"], meta.get("blob") or meta["id"])
+                                             if meta else entry_name())
+                            os.makedirs(entry, mode=0o700)
+                            try:
+                                write_aside(entry, Hashed(fd), name, meta, parent)
+                            except BaseException:
+                                shutil.rmtree(entry, ignore_errors=True)
+                                raise
+                    os.close(fd)
+                    watched.remove(item)
+                except Exception:
+                    time.sleep(2)  # no room yet: it still has the file
+    finally:
+        os._exit(0)
 
 
 def new_meta(name, parent):
@@ -1417,16 +1530,18 @@ def new_meta(name, parent):
 
 def recover():
     """Put into the store what was kept aside. An entry goes only once it is in."""
+    watched = []
     for name in rescued():
         try:
-            recover_one(name)
-        except (Fail, OSError, ValueError, KeyError) as error:
+            recover_one(name, watched)
+        except (Fail, OSError, ValueError, KeyError, IndexError) as error:
             print("oma-gami: something is still waiting to be saved: %s" % error, file=sys.stderr)
     with contextlib.suppress(OSError):
         os.rmdir(p_rescue())
+    watch(watched)
 
 
-def recover_one(name):
+def recover_one(name, watched):
     entry = p_rescue(name)
     _, item_id, base = name.split(".")
     current = read_meta(valid_id(item_id)) if item_id and os.path.isfile(p_store("i", item_id)) else None
@@ -1434,21 +1549,10 @@ def recover_one(name):
         # The item has moved on since: this version goes in beside it.
         current = None
     plain = os.path.join(entry, "plain")
-    if os.path.isdir(plain):
-        for file in os.listdir(plain):
-            path = os.path.join(plain, file)
-            stamp = stamp_of(path)
-            if current:
-                sync_one(item_id, current, path)
-            else:
-                with open(path, "rb") as fh:
-                    put_stream(fh, file, "drawer", "created")
-                commit_store()
-            if stamp_of(path) != stamp:
-                raise Fail("it changed meanwhile")
-            wipe_file(path)
-        os.rmdir(plain)
-    elif os.path.isfile(os.path.join(entry, "meta")):
+    if os.path.isdir(plain) and os.listdir(plain):
+        settle(entry, None, current, "", 0, watched)
+        return
+    if os.path.isfile(os.path.join(entry, "meta")):
         stored = json.loads(decrypt_bytes(os.path.join(entry, "meta")).decode())
         target = item_id if current else new_id()
         stored["blob"] = new_id()
@@ -1464,6 +1568,43 @@ def recover_one(name):
     shutil.rmtree(entry)
 
 
+def settle_opened(index, known, watched):
+    """Claim and settle everything in `open`."""
+    patience = time.monotonic() + 1
+    for turn in range(4):  # again for what was saved under a name just claimed
+        if turn == 2:
+            # An app that keeps saving finds the folder gone from here on: its
+            # save fails, and it says so, instead of racing the lock for ever.
+            for name in os.listdir(p_run("open")):
+                if not name.endswith(SHUT):
+                    with contextlib.suppress(OSError):
+                        os.rename(p_run("open", name), p_run("open", name + SHUT))
+        paths = list(opened_files())
+        if not paths:
+            return
+        for path in paths:
+            item_id = item_of(path)
+            meta = index.get(item_id)
+            is_copy = os.path.relpath(path, p_run("open")).count(os.sep) == 1 and (
+                meta is None or os.path.basename(path) == safe_name(meta["name"]))
+            try:
+                if is_copy and meta:
+                    entry = claim(path, item_id, meta.get("blob") or item_id)
+                else:
+                    entry = claim(path)
+            except OSError as error:
+                if os.path.lexists(path):
+                    print("oma-gami: could not move %s aside: %s" % (item_id, error), file=sys.stderr)
+                continue
+            try:
+                now = settle(entry, known.get(item_id) if is_copy else None, meta if is_copy else None,
+                             (meta or {}).get("parent", ""), patience, watched)
+                if is_copy and meta and now:
+                    index[item_id] = now
+            except Exception as error:
+                print("oma-gami: could not save %s: %s" % (item_id, error), file=sys.stderr)
+
+
 def cmd_lock(args):
     with uninterrupted(), session(timeout=20):
         folder = runtime_dir()
@@ -1474,29 +1615,20 @@ def cmd_lock(args):
                     index = load_index()
                 except Exception as error:  # what it would tell is not worth keeping the key for
                     print("oma-gami: could not read the index: %s" % error, file=sys.stderr)
-            # The key first: storing only needs the public one.
+            known = read_known()
+            # The key first, as storing only needs the public one, and with it
+            # all that can be made again, which also makes room.
             wipe_file(p_run("id"))
-            safe = {}
-            try:
-                safe = store_opened(index)
-            except Exception as error:
-                print("oma-gami: could not save changes back: %s" % error, file=sys.stderr)
-            # All that can be made again goes next, which also makes room.
             for name in os.listdir(folder):
                 if name != "open":
                     wipe_tree(p_run(name))
+            watched = []
             try:
-                paths = list(opened_files())
-                for path in paths:
-                    with contextlib.suppress(FileNotFoundError):
-                        if path in safe and stamp_of(path) == safe[path]:
-                            wipe_file(path)
-                for path in paths:
-                    if os.path.lexists(path):
-                        preserve(path, index)
+                settle_opened(index, known, watched)
             except Exception as error:
                 print("oma-gami: could not finish locking: %s" % error, file=sys.stderr)
             prune(folder)
+            watch(watched)
             scrub_traces(prefixes=[p_run("open"), p_run("prev")])
     waiting = rescued()
     if os.path.isdir(folder) or any(os.path.isdir(p_rescue(name, "plain")) for name in waiting):
@@ -1748,8 +1880,16 @@ def materialize(item_id):
     os.makedirs(folder, mode=0o700, exist_ok=True)
     dest = os.path.join(folder, safe_name(meta["name"]))
     if not os.path.isfile(dest):
-        decrypt_to(blob_of(meta), dest, meta["size"])
-        write_stamp(item_id, stamp_of(dest))
+        # Finished and noted under a name of ours, and never put over a file
+        # that an app may have saved there meanwhile.
+        tmp = os.path.join(folder, ".oma-gami-" + new_id())
+        decrypt_to(blob_of(meta), tmp, meta["size"])
+        with open(tmp, "rb") as fh:
+            write_stamp(item_id, stamp_of(tmp), sha_of(fh.fileno()))
+        try:
+            rename_noreplace(tmp, dest)
+        except FileExistsError:
+            wipe_file(tmp)
     return dest
 
 
@@ -1758,22 +1898,31 @@ def materialize(item_id):
 
 def stamp_of(path):
     st = os.stat(path)
-    return [st.st_mtime_ns, st.st_size, st.st_ctime_ns, st.st_ino]
+    return [st.st_mtime_ns, st.st_size, st.st_ino]
 
 
-def write_stamp(item_id, stamp):
+def write_stamp(item_id, stamp, sha):
+    """Note what the store has of an opened copy: how the file looked, to tell
+    quickly that it changed, and the hash, to tell for certain on locking."""
     # Apart from the copies, which can have any name.
     os.makedirs(p_run("stamps"), mode=0o700, exist_ok=True)
     with open(p_run("stamps", item_id), "w") as fh:
-        json.dump(stamp, fh)
+        json.dump([stamp, sha], fh)
 
 
 def read_stamp(item_id):
     try:
         with open(p_run("stamps", item_id)) as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
-        return None
+            stamp, sha = json.load(fh)
+            return stamp, sha
+    except (OSError, ValueError, TypeError):
+        return None, None
+
+
+def read_known():
+    if not os.path.isdir(p_run("stamps")):
+        return {}
+    return {item_id: read_stamp(item_id)[1] for item_id in os.listdir(p_run("stamps"))}
 
 
 def edited_meta(meta, blob, size, head):
@@ -1800,12 +1949,14 @@ def sync_opened():
         path = os.path.join(folder, item_id, safe_name(meta["name"]))
         try:
             stamp = stamp_of(path)
-            if stamp == read_stamp(item_id):
+            if stamp == read_stamp(item_id)[0]:
                 continue
-            sync_one(item_id, meta, path)
+            with open(path, "rb") as fh:
+                source = Hashed(fh.fileno())
+                sync_one(item_id, meta, source)
             # The stamp is from before it was read, so an edit made while
             # this ran is picked up next time.
-            write_stamp(item_id, stamp)
+            write_stamp(item_id, stamp, source.sha())
         except (Fail, OSError) as error:
             if os.path.lexists(path):
                 failed[item_id] = error
@@ -1814,13 +1965,12 @@ def sync_opened():
     return changed, failed
 
 
-def sync_one(item_id, meta, path):
+def sync_one(item_id, meta, source):
     """The edit goes to a new blob and the metadata then switches to it in one
     rename: a power cut leaves either version whole, never a mix."""
     blob = new_id()
     try:
-        with open(path, "rb") as fh:
-            stored = edited_meta(meta, blob, *encrypt_stream(fh, p_store("d", blob)))
+        stored = edited_meta(meta, blob, *encrypt_stream(source, p_store("d", blob)))
         fsync_dir(p_store("d"))
         write_meta(item_id, stored)
     except BaseException:
@@ -2000,6 +2150,7 @@ def restore_one(index, item_id, dest):
     else:
         target = decrypt_to(blob_of(meta), target, meta["size"], replace=False, meta=meta)
         fsync_dir(os.path.dirname(target))
+        let_go(meta)
     # Only now, with the file safely out, does the drawer let go of it.
     remove_item(meta)
     return target
@@ -2024,6 +2175,19 @@ def cmd_restore(args):
     return EXIT_OK
 
 
+def let_go(meta):
+    """Take the opened copy of an item just restored out of the way. If an app
+    saved it after it was last stored, that version goes in as a new item."""
+    copy = p_run("open", meta["id"], safe_name(meta["name"]))
+    if not os.path.isfile(copy):
+        return
+    watched = []
+    try:
+        settle(claim(copy), read_stamp(meta["id"])[1], None, "", time.monotonic() + 1, watched)
+    finally:
+        watch(watched)
+
+
 def remove_item(meta):
     item_id = meta["id"]
     with session():
@@ -2031,7 +2195,8 @@ def remove_item(meta):
         # an item that cannot be opened.
         _unlink(p_store("i", item_id))
         _unlink(blob_of(meta))
-        # Only its own copy: a file an app saved beside it stays, and goes
+        # The item is being deleted, or `let_go` has seen to its opened copy.
+        # Only that copy goes: a file an app saved beside it stays, and goes
         # into the drawer when it locks.
         if meta.get("name") and os.path.isdir(p_run("open", item_id)):
             copy = p_run("open", item_id, safe_name(meta["name"]))

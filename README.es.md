@@ -71,7 +71,7 @@ Lo demás que usa (Python, `grim`, `slurp`, `wl-clipboard`) viene con Omarchy.
 | Clic derecho en un archivo | Abrir, restaurar a donde estaba, eliminar |
 | Clic derecho en la parte vacía | Nueva carpeta, documento o nota, pegar, cambiar la contraseña y elegir si el pliegue muestra tus ventanas o solo el fondo |
 
-Bloquear la pantalla o cerrar la sesión siempre bloquea el cajón. Guarda antes lo que tengas abierto: lo que una aplicación guarde después de bloquear se pierde, porque la copia en memoria ya no existe. Los archivos nuevos que guardes junto a uno abierto entran en el cajón al bloquear, también los temporales que deje ahí una aplicación.
+Bloquear la pantalla o cerrar la sesión siempre bloquea el cajón. Guarda antes lo que tengas abierto: una vez bloqueado, sus copias en memoria ya no existen y lo que una aplicación guarde después puede perderse. Los archivos nuevos que guardes junto a uno abierto entran en el cajón al bloquear, también los temporales que deje ahí una aplicación.
 
 ### Desde la terminal
 

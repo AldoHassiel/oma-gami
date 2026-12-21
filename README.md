@@ -71,7 +71,7 @@ Everything else it uses (Python, `grim`, `slurp`, `wl-clipboard`) comes with Oma
 | Right click a file | Open, restore to where it came from, delete |
 | Right click the empty part | New folder, text document or note, paste, change the password, and choose whether the fold shows your windows or only the wallpaper |
 
-Locking the screen or logging out always locks the drawer. Save your open files first: what an app saves after the drawer is locked is lost, because the copy in memory is gone. New files saved next to an opened one go into the drawer when it locks, including the temporary ones an app leaves there.
+Locking the screen or logging out always locks the drawer. Save your open files first: once the drawer is locked, its copies in memory are gone, and what an app saves later may be lost. New files saved next to an opened one go into the drawer when it locks, including the temporary ones an app leaves there.
 
 ### From the terminal
 
