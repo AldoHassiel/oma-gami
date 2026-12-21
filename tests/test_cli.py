@@ -33,6 +33,7 @@ class CliTest(unittest.TestCase):
             "HOME": os.path.join(self.tmp, "home"),
             "XDG_CACHE_HOME": os.path.join(self.tmp, "home", ".cache"),
             "XDG_DATA_HOME": os.path.join(self.tmp, "home", ".local", "share"),
+            "XDG_STATE_HOME": os.path.join(self.tmp, "home", ".local", "state"),
             "LANG": "C",
         })
         if not os.environ.get("OMA_GAMI_REAL_AGE"):
@@ -42,7 +43,16 @@ class CliTest(unittest.TestCase):
         self.setup_store()
 
     def tearDown(self):
+        self.reboot()
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def reboot(self):
+        """Forget all that is in memory."""
+        run = os.path.join(self.tmp, "run")
+        for folder, _, _ in os.walk(run):
+            os.chmod(folder, 0o700)
+        shutil.rmtree(run)
+        os.makedirs(run, mode=0o700)
 
     def cli(self, *args, input=None, check=True):
         proc = subprocess.run([sys.executable, CLI] + list(args), env=self.env, input=input,
@@ -231,11 +241,10 @@ class CliTest(unittest.TestCase):
             time.sleep(delay)
             self.cli("lock")
             unlock.wait()
-            self.assertFalse(os.path.exists(run), "nothing decrypted may outlive the lock")
+            self.assert_locked()
 
     def test_lock_beside_running_decrypts_leaves_nothing(self):
         ids = [self.put_text("f%d.txt" % n, "x" * 200000) for n in range(6)]
-        run = self.run_dir()
         for _ in range(3):
             self.unlock()
             busy = [subprocess.Popen([sys.executable, CLI] + command, env=self.env,
@@ -244,7 +253,7 @@ class CliTest(unittest.TestCase):
             self.cli("lock")
             for proc in busy:
                 proc.wait()
-            self.assertFalse(os.path.exists(run))
+            self.assert_locked()
 
     def test_any_file_name_survives_being_opened(self):
         self.unlock()
@@ -283,30 +292,6 @@ class CliTest(unittest.TestCase):
         self.cli("restore", item)
         self.assertEqual(self.read(path), "edited")
 
-    def test_edits_survive_a_store_that_cannot_be_written(self):
-        item = self.put_text("a.txt", "old")
-        other = self.put_text("b.txt", "old")
-        self.unlock()
-        for each in (item, other):
-            self.write(self.path_of(each), "secret edit")
-        blobs = os.path.join(self.env["OMA_GAMI_STORE"], "d")
-        os.chmod(blobs, 0o500)
-        try:
-            self.assertEqual(self.cli("lock", check=False).returncode, 6)
-        finally:
-            os.chmod(blobs, 0o700)
-        aside = self.run_dir() + ".unsaved"
-        self.assertFalse(os.path.exists(self.run_dir()))
-        for root, _, files in os.walk(aside):
-            for name in files:
-                with open(os.path.join(root, name), "rb") as fh:
-                    self.assertNotIn(b"secret edit", fh.read(), "kept aside encrypted only")
-        self.unlock()
-        for each in (item, other):
-            self.assertEqual(self.read(self.path_of(each)), "secret edit")
-        self.assertFalse(os.path.exists(aside))
-        self.assertEqual(len(self.blobs()), 4, "the old contents are gone")
-
     def test_power_cut_during_sync_leaves_one_whole_version(self):
         for step in ("write_meta", "commit_store"):
             item = self.put_text(step, "short")
@@ -321,7 +306,7 @@ class CliTest(unittest.TestCase):
                     mod.main(["sync"])
                     os._exit(0)
                 self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 9)
-            shutil.rmtree(self.run_dir())
+            self.reboot()
             self.unlock()
             self.assertIn(self.read(self.path_of(item)), ("short", "much longer than it was"))
 
@@ -335,7 +320,7 @@ class CliTest(unittest.TestCase):
             self.write(os.path.join(folder, name), name)
         os.symlink("/etc/hostname", os.path.join(folder, "link"))
         self.cli("lock")
-        self.assertFalse(os.path.exists(self.run_dir()))
+        self.assert_locked()
         self.unlock()
         items = self.items()
         self.assertEqual(set(items), {"a.txt", "export.pdf", ".a.txt.swp", "a.txt~", "b.tmp", "deep.bak"})
@@ -343,260 +328,314 @@ class CliTest(unittest.TestCase):
         self.cli("lock")
         self.assertEqual(len(self.blobs()), 12, "opening them does not make more")
 
-    def opened_with_work(self):
-        """An opened item with an edit, and two new files beside it."""
-        item = self.put_text("a.txt", "old")
-        self.unlock()
-        path = self.path_of(item)
-        self.write(path, "secret edit")
-        self.write(os.path.join(os.path.dirname(path), "new.txt"), "secret new")
-        self.write(os.path.join(os.path.dirname(path), "other~"), "secret other")
-        return item
-
-    def assert_all_there(self, item):
-        self.unlock()
-        items = self.items()
-        self.assertEqual({n: self.read(self.path_of(m["id"])) for n, m in items.items()},
-                         {"a.txt": "secret edit", "new.txt": "secret new", "other~": "secret other"})
-        self.assertEqual(items["a.txt"]["id"], item)
-        self.assertFalse(os.path.exists(self.run_dir() + ".unsaved"))
-        self.cli("lock")
-        self.assertEqual(len(self.blobs()), 6)
+    # --------------------------------------------- locking: all or nothing
 
     def memory(self):
+        """What is in memory: {path: contents}."""
         found = {}
-        for root in (self.run_dir(), self.run_dir() + ".unsaved"):
-            for folder, _, files in os.walk(root):
-                for name in files:
-                    with open(os.path.join(folder, name), "rb") as fh:
-                        found[os.path.join(folder, name)] = fh.read()
+        for folder, _, files in os.walk(self.run_dir()):
+            for name in files:
+                with open(os.path.join(folder, name), "rb") as fh:
+                    found[os.path.join(folder, name)] = fh.read()
         return found
 
-    def lock_failing(self, broken, code):
-        """Lock with some of the backend failing, as with a full disk."""
-        with self.backend() as mod:
-            broken(mod)
-            err = io.StringIO()
-            with contextlib.redirect_stderr(err):
-                self.assertEqual(mod.main(["lock"]), code, err.getvalue())
-        self.assertFalse(os.path.exists(os.path.join(self.run_dir(), "id")), "the key never stays")
-
-    @staticmethod
-    def full(*args, **kw):
-        raise OSError(28, "No space left on device")
-
-    def test_new_files_survive_a_full_disk(self):
-        item = self.opened_with_work()
-        def disk(mod):
-            encrypt = mod.encrypt_stream
-            mod.encrypt_stream = lambda source, dest, pad=True: (
-                self.full() if dest.startswith(mod.store_dir()) else encrypt(source, dest, pad))
-        self.lock_failing(disk, 6)
-        self.assertFalse(os.path.exists(self.run_dir()))
-        self.assertFalse([d for d in self.memory().values() if b"secret" in d], "encrypted only")
-        self.assertEqual(self.cli("lock", check=False).returncode, 6, "it keeps saying so")
-        self.assert_all_there(item)
-
-    def test_one_file_that_fails_does_not_stop_the_others(self):
-        item = self.opened_with_work()
-        def one(mod):
-            put = mod.put_stream
-            mod.put_stream = lambda source, name, *a, **k: (
-                self.full() if name == "new.txt" else put(source, name, *a, **k))
-        self.lock_failing(one, 6)
-        self.assertEqual(len(self.blobs()), 4)
-        self.assert_all_there(item)
-
-    def test_full_disk_and_memory_is_a_failed_lock_that_loses_nothing(self):
-        item = self.opened_with_work()
-        self.lock_failing(lambda mod: setattr(mod, "encrypt_stream", self.full), 7)
-        self.assertEqual(sorted(self.memory().values()), [b"secret edit", b"secret new", b"secret other"])
-        self.assertEqual(self.cli("lock", check=False).returncode, 7, "locking again deletes nothing")
-        self.assertEqual(len(self.memory()), 3)
-        self.assert_all_there(item)
-
-    def test_nothing_is_deleted_when_nothing_works(self):
-        self.opened_with_work()
-        def everything(mod):
-            for name in ("encrypt_stream", "load_index"):
-                setattr(mod, name, self.full)
-            mod.p_rescue = lambda *parts: os.path.join("/proc/nowhere", *parts)
-        self.lock_failing(everything, 7)
-        self.assertEqual(sorted(self.memory().values()), [b"secret edit", b"secret new", b"secret other"])
-        # The next lock has no index any more, and still loses nothing.
-        self.assertEqual(self.cli("lock").returncode, 0)
+    def assert_locked(self):
+        """Nothing decrypted, and nowhere to leave it."""
         self.assertEqual(self.memory(), {})
-        self.unlock()
-        texts = sorted(self.read(self.path_of(m["id"])) for m in json.loads(self.cli("list", "--json").stdout))
-        self.assertEqual(texts, ["old", "secret edit", "secret new", "secret other"])
+        self.assertEqual(os.listdir(self.run_dir()), ["open"])
+        with self.assertRaises(PermissionError):
+            os.makedirs(os.path.join(self.run_dir(), "open", "0123456789abcdef", "a" * 20))
+
+    def assert_unlocked(self):
+        self.assertTrue(os.path.isfile(os.path.join(self.run_dir(), "id")))
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir(), "closing")))
 
     def texts(self):
         self.unlock()
         return sorted(self.read(self.path_of(m["id"])) for m in json.loads(self.cli("list", "--json").stdout))
 
-    def lock_racing(self, step, act, before=True, times=1):
-        """Lock, acting as an editor right before or after a step of it."""
+    def empty_drawer(self):
+        self.cli("delete", *[m["id"] for m in json.loads(self.cli("list", "--json").stdout)])
+        self.cli("lock")
+
+    @staticmethod
+    def full(*args, **kw):
+        raise OSError(28, "No space left on device")
+
+    def opened_with_work(self):
+        """An opened item with an edit, and two new files beside it."""
+        item = self.put_text("a.txt", "old")
+        self.unlock()
+        path = self.path_of(item)
+        self.write(path, "edit")
+        self.write(os.path.join(os.path.dirname(path), "new.txt"), "new")
+        self.write(os.path.join(os.path.dirname(path), "other~"), "other")
+        return item
+
+    def test_a_lock_that_cannot_store_changes_nothing(self):
+        def one_file(mod):
+            put = mod.put_stream
+            mod.put_stream = lambda source, name, *a, **k: (
+                self.full() if name == "new.txt" else put(source, name, *a, **k))
+        broken = [lambda mod: setattr(mod, "encrypt_stream", self.full), one_file,
+                  lambda mod: setattr(mod, "load_index", self.full),
+                  lambda mod: setattr(mod, "sync_one", self.full),
+                  lambda mod: setattr(mod, "exchange", self.full)]
+        for number, breaks in enumerate(broken):
+            with self.subTest(number=number):
+                item = self.opened_with_work()
+                for _ in range(2):
+                    with self.backend() as mod, contextlib.redirect_stderr(io.StringIO()) as err:
+                        breaks(mod)
+                        self.assertEqual(mod.main(["lock"]), 2)
+                        self.assertIn("No space", err.getvalue())
+                    self.assert_unlocked()
+                self.assertEqual(self.read(self.path_of(item)), "edit", "under its own name, ready to go on")
+                self.cli("lock")
+                self.assert_locked()
+                self.assertEqual(self.texts(), ["edit", "new", "other"], "once each")
+                self.assertEqual(self.items()["a.txt"]["id"], item)
+                self.assertEqual(len(self.blobs()), 6)
+                self.empty_drawer()
+
+    def lock_racing(self, step, act, before=True, nth=0):
+        """Lock, acting right before or after the nth time of a step of it."""
         with self.backend() as mod:
             real = getattr(mod, step)
-            left = [times]
+            left = [nth]
             def racing(*args, **kw):
-                mine = left[0] > 0
+                mine = left[0] == 0
                 left[0] -= 1
                 if mine and before:
-                    act(*args)
+                    act()
                 result = real(*args, **kw)
                 if mine and not before:
-                    act(*args)
+                    act()
                 return result
             setattr(mod, step, racing)
             with contextlib.redirect_stderr(io.StringIO()):
                 return mod.main(["lock"])
 
     def test_editor_saving_at_any_step_of_the_lock(self):
-        """Both ways editors save: over the same file, and by renaming a new
-        one onto it."""
+        """Whichever way it saves. If it managed to, that is what is in the
+        drawer; if not it was told. There is one item either way."""
         def in_place(path):
-            self.write(path, "newest")
+            with open(path, "r+") as fh:
+                fh.truncate()
+                fh.write("newest")
         def by_rename(path):
             os.replace(self.write(os.path.join(self.tmp, "home", "tmp"), "newest"), path)
-        steps = [("claim", True), ("claim", False), ("settle", True), ("no_writers", True), ("sha_of", True),
-                 ("sha_of", False), ("sync_one", True), ("sync_one", False), ("wipe_file", False), ("prune", True)]
-        for save in (in_place, by_rename):
+        def making_the_folder(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            self.write(path, "newest")
+        steps = [(step, before) for before in (True, False) for step in (
+            "in_use", "exchange", "store_opened", "sync_one", "write_stamp", "wipe_exact", "prune", "wipe_tree", "scrub_traces")]
+        outcomes = set()
+        item = self.put_text("a.txt", "old")
+        for save in (in_place, by_rename, making_the_folder):
             for step, before in steps:
                 with self.subTest(save=save.__name__, step=step, before=before):
-                    item = self.put_text("a.txt", "old")
                     self.unlock()
                     path = self.path_of(item)
-                    self.write(path, "edit")
-                    def act(*args):
-                        with contextlib.suppress(FileNotFoundError):
-                            if os.path.isdir(os.path.dirname(path)):
-                                save(path)
-                                saved.append(1)
+                    edited = "edited before %s %s %s" % (save.__name__, step, before)
+                    self.write(path, edited)
                     saved = []
-                    self.lock_racing(step, act, before)
-                    self.assertTrue(saved)
-                    texts = self.texts()
-                    self.assertIn("newest", texts)
-                    self.assertFalse(os.path.exists(os.path.join(self.run_dir() + ".unsaved")))
-                    self.cli("delete", *[m["id"] for m in json.loads(self.cli("list", "--json").stdout)])
+                    def act():
+                        try:
+                            save(path)
+                            saved.append(True)
+                        except OSError:
+                            saved.append(False)
+                    self.assertEqual(self.lock_racing(step, act, before), 0)
+                    self.assertEqual(len(saved), 1)
+                    self.assert_locked()
+                    outcomes.add(saved[0])
+                    self.assertEqual(self.texts(), ["newest" if saved[0] else edited])
                     self.cli("lock")
+        self.assertEqual(len(self.blobs()), 2)
+        self.assertEqual(outcomes, {True, False})
 
-    def wait_for(self, check):
-        import time
-        end = time.time() + 15
-        while time.time() < end:
-            if check():
-                return
-            time.sleep(0.1)
-        self.fail("never happened")
+    def test_killed_at_any_step_of_the_lock(self):
+        """The next command puts everything back, and the next lock stores
+        each thing once."""
+        steps = ("in_use", "make_sealed", "exchange", "store_opened", "sync_one", "put_stream", "write_meta",
+                 "commit_store", "change_index", "write_stamp", "wipe_exact", "wipe_file", "overwrite", "prune", "wipe_tree")
+        killed = 0
+        often = ("in_use", "make_sealed", "write_meta", "commit_store", "write_stamp", "wipe_exact", "wipe_file")
+        for step in steps:
+            for nth in (0, 1) if step in often else (0,):
+                for before in (True, False):
+                    with self.subTest(step=step, nth=nth, before=before):
+                        item = self.put_text("a.txt", "old")
+                        self.unlock()
+                        path = self.path_of(item)
+                        self.write(path, "edit")
+                        self.write(os.path.join(os.path.dirname(path), "new.txt"), "new")
+                        pid = os.fork()
+                        if pid == 0:
+                            self.lock_racing(step, lambda: os._exit(9), before, nth)
+                            os._exit(0)
+                        killed += os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 9
+                        if self.status()["unlocked"]:
+                            self.cli("sync")
+                            self.assert_unlocked()
+                            self.assertEqual(self.read(self.path_of(item)), "edit")
+                        self.cli("lock")
+                        self.assert_locked()
+                        self.assertEqual(self.texts(), ["edit", "new"])
+                        self.assertEqual(set(self.items()), {"a.txt", "new.txt"})
+                        self.empty_drawer()
+        self.assertGreater(killed, 35)
 
-    def test_app_that_keeps_the_file_open_and_saves_after_the_lock(self):
-        aside = self.run_dir() + ".unsaved"
-        for touch in (True, False):
-            item = self.put_text("a.txt", "old")
+    @contextlib.contextmanager
+    def app(self, code, *args, cwd=None):
+        """Some other program, that runs until the block ends."""
+        proc = subprocess.Popen([sys.executable, "-c", code + "\nprint(flush=True)\ninput()", *args], cwd=cwd,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        proc.stdout.readline()
+        try:
+            yield proc
+        finally:
+            proc.communicate(b"\n")
+
+    def test_it_does_not_lock_while_an_app_has_a_file_open(self):
+        item = self.put_text("a.txt", "old")
+        self.put_text("b.txt", "b")
+        reads = "import sys\nfh = open(sys.stdin.readline().strip())"
+        ways = {
+            "started with its path": lambda path: self.app("", path),
+            "started with its address": lambda path: self.app("", "file://" + path),
+            "works in its folder": lambda path: self.app("", cwd=os.path.dirname(path)),
+        }
+        for way, start in ways.items():
+            with self.subTest(way=way):
+                self.unlock()
+                path = self.path_of(item)
+                self.path_of(self.items()["b.txt"]["id"])
+                with start(path):
+                    self.write(path, way)
+                    proc = self.cli("lock", "--json", check=False)
+                    self.assertEqual(proc.returncode, 6)
+                    self.assertEqual(json.loads(proc.stdout), {"open": ["a.txt"]})
+                    self.assert_unlocked()
+                    self.assertEqual(self.read(path), way, "untouched")
+                    self.assertEqual(json.loads(self.cli("sync", "--json").stdout), [], "and already stored")
+                self.cli("lock")
+                self.assert_locked()
+        self.unlock()
+        path = self.path_of(item)
+        proc = subprocess.Popen([sys.executable, "-c", reads + "\nprint(flush=True)\ninput()"],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        proc.stdin.write(path.encode() + b"\n")
+        proc.stdin.flush()
+        proc.stdout.readline()
+        self.assertEqual(self.cli("lock", check=False).returncode, 6, "it holds the file, to read it")
+        self.cli("lock", "--anyway")
+        self.assert_locked()
+        self.unlock()
+        self.path_of(item)
+        self.cli("lock")  # what it holds is a copy long gone
+        proc.communicate(b"\n")
+
+    def test_an_app_writing_stops_even_lock_anyway(self):
+        item = self.put_text("a.txt", "old")
+        self.unlock()
+        beside = self.write(os.path.join(os.path.dirname(self.path_of(item)), ".~lock.a.txt#"), "me")
+        with open(self.path_of(item), "r+") as app:
+            for _ in range(2):
+                proc = self.cli("lock", "--anyway", check=False)
+                self.assertEqual(proc.returncode, 6)
+                self.assertIn("a.txt", proc.stderr)
+                self.assert_unlocked()
+                self.assertTrue(os.path.exists(beside))
+                self.assertEqual(len(self.blobs()), 2, "nothing went in")
+            app.write("saved late")
+        os.unlink(beside)
+        self.cli("lock")
+        self.assertEqual(self.texts(), ["saved late"])
+        self.assertEqual(list(self.items()), ["a.txt"])
+
+    def test_unreadable_file_does_not_keep_it_from_locking(self):
+        item = self.put_text("a.txt", "a")
+        self.unlock()
+        os.chmod(self.write(os.path.join(os.path.dirname(self.path_of(item)), "b.txt"), "b"), 0)
+        self.cli("lock")
+        self.assertEqual(self.texts(), ["a", "b"])
+
+    def test_what_older_versions_could_not_store_goes_in(self):
+        edited, moved, plain = (self.put_text(n, "old") for n in ("a.txt", "b.txt", "c.txt"))
+        old = self.run_dir() + ".unsaved"
+        with self.backend() as mod:
+            for number, (item, base, name) in enumerate((
+                    (edited, edited, "a.txt"), (moved, "x" * 20, "b.txt"), ("", "", "new.txt"))):
+                entry = os.path.join(old, "%s.%s.%s" % (str(number + 2) * 20, item, base))
+                os.makedirs(entry)
+                text = ("kept " + name).encode()
+                mod.encrypt_bytes(text, os.path.join(entry, "data"))
+                mod.encrypt_bytes(json.dumps({"name": name, "size": len(text)}).encode(), os.path.join(entry, "meta"))
+        self.write(os.path.join(old, "%s.%s.%s" % ("7" * 20, plain, plain), "plain", "c.txt"), "kept c.txt")
+        # And one left decrypted where they were opened.
+        self.write(os.path.join(self.run_dir(), "open", "k" * 20, "d.txt"), "kept d.txt")
+        self.unlock()
+        self.assertFalse(os.path.exists(old))
+        self.cli("lock")
+        self.assert_locked()
+        self.assertEqual(self.texts(), sorted(["old", "kept a.txt", "kept b.txt", "kept c.txt", "kept d.txt", "kept new.txt"]))
+        self.assertEqual(self.read(self.path_of(edited)), "kept a.txt", "the same item")
+        self.assertEqual(self.read(self.path_of(moved)), "old", "it had changed since")
+
+    def test_an_app_just_launched_counts_as_open(self):
+        item = self.put_text("a.txt", "old")
+        self.unlock()
+        self.cli("open", item, "--app", "/nowhere.desktop")
+        self.assertEqual(self.cli("lock", check=False).returncode, 6)
+        mark = os.path.join(self.run_dir(), "launched", item)
+        os.utime(mark, (1, 1))
+        self.cli("lock")
+
+    def test_window_from_before_a_lock_cannot_touch_the_new_copy(self):
+        item = self.put_text("a.txt", "old")
+        self.unlock()
+        before = self.path_of(item)
+        with self.app("", before):
+            self.cli("lock", "--anyway")
             self.unlock()
             path = self.path_of(item)
-            with open(path, "r+") as app:
-                self.cli("lock")
-                self.assertEqual(self.memory(), {}, "no decrypted file has a name any more")
-                if touch:
-                    app.write("saved late")
-            if touch:
-                self.wait_for(lambda: os.path.isdir(aside) and [
-                    1 for _, _, files in os.walk(aside) if "meta" in files])
-                self.assertFalse([d for d in self.memory().values() if b"late" in d], "encrypted only")
-            self.assertEqual(self.texts(), ["saved late" if touch else "old"])
-            self.assertEqual(list(self.items()), ["a.txt"])
-            self.cli("delete", item)
-            self.cli("lock")
+            self.assertNotEqual(path, before)
+            self.write(path, "newer")
+            with self.assertRaises(OSError):
+                self.write(before, "from the old window")
+            self.cli("lock")  # the old window does not count
+        self.assertEqual(self.texts(), ["newer"])
 
-    def test_app_with_a_new_file_or_a_restored_one_still_open(self):
-        aside = self.run_dir() + ".unsaved"
-        def saved_late():
-            return [1 for _, _, files in os.walk(aside) if "meta" in files]
-        item = self.put_text("a.txt", "old")
-        self.unlock()
-        new = self.write(os.path.join(os.path.dirname(self.path_of(item)), "new.txt"), "")
-        with open(new, "w") as app:
-            blobs = os.path.join(self.env["OMA_GAMI_STORE"], "d")
-            os.chmod(blobs, 0o500)
-            self.assertEqual(self.cli("lock", check=False).returncode, 6)
-            os.chmod(blobs, 0o700)
-            app.write("new, saved late")
-        self.wait_for(lambda: len(saved_late()) == 2)
-        self.assertEqual(self.texts(), ["", "new, saved late", "old"])
-        with open(self.path_of(item), "w") as app:
-            self.cli("restore", item)
-            app.write("restored, saved late")
-        self.wait_for(saved_late)
-        self.cli("lock", check=False)
-        self.assertIn("restored, saved late", self.texts())
-
-    def test_app_halfway_through_a_save_is_waited_for(self):
-        import threading
-        item = self.put_text("a.txt", "old")
-        self.unlock()
-        app = open(self.path_of(item), "w")
-        app.write("first half, ")
-        app.flush()
-        def finish():
-            app.write("second half")
-            app.close()
-        timer = threading.Timer(0.5, finish)
-        timer.start()
-        self.cli("lock")
-        timer.join()
-        self.assertEqual(self.texts(), ["first half, second half"])
-        self.assertEqual(len(self.blobs()), 2)
-
-    def test_app_saving_while_kept_files_are_recovered(self):
-        item = self.put_text("a.txt", "old")
-        self.unlock()
-        self.write(self.path_of(item), "edit")
-        self.lock_failing(lambda mod: setattr(mod, "encrypt_stream", self.full), 7)
-        kept = [p for p in self.memory() if p.endswith("a.txt")][0]
-        app = open(kept, "r+")
-        self.unlock()
-        app.write("edit saved late")
-        app.close()
-        aside = self.run_dir() + ".unsaved"
-        self.wait_for(lambda: [1 for _, _, files in os.walk(aside) if "meta" in files])
-        self.cli("lock", check=False)
-        self.assertEqual(self.texts(), ["edit saved late"])
-
-    def test_edit_saved_while_it_is_being_restored(self):
+    def test_nothing_goes_out_while_an_app_has_it_open(self):
         path = self.write(os.path.join(self.tmp, "home", "a.txt"), "old")
         self.cli("put", path)
         self.unlock()
         item = self.items()["a.txt"]["id"]
-        opened = self.path_of(item)
-        with self.backend() as mod, contextlib.redirect_stdout(io.StringIO()):
-            real = mod.let_go
-            mod.let_go = lambda meta: (self.write(opened, "newest"), real(meta))
-            self.assertEqual(mod.main(["restore", item]), 0)
+        with self.app("", self.path_of(item)):
+            proc = self.cli("restore", item, check=False)
+            self.assertEqual(proc.returncode, 6)
+            self.assertIn("a.txt", proc.stderr)
+        self.assertFalse(os.path.exists(path))
+        self.cli("restore", item)
         self.assertEqual(self.read(path), "old")
-        self.assertEqual(self.texts(), ["newest"])
 
-    def test_killed_at_any_step_of_the_lock(self):
-        for step in ("claim", "settle", "sync_one", "write_meta", "commit_store", "wipe_file", "prune"):
-            for after in (0, 1):
-                with self.subTest(step=step, after=after):
-                    item = self.put_text("a.txt", "old")
-                    self.unlock()
-                    path = self.path_of(item)
-                    self.write(path, "edit")
-                    self.write(os.path.join(os.path.dirname(path), "new.txt"), "new")
-                    pid = os.fork()
-                    if pid == 0:
-                        self.lock_racing(step, lambda *a: os._exit(9), before=not after)
-                        os._exit(0)
-                    os.waitpid(pid, 0)
-                    self.cli("lock", check=False)
-                    texts = self.texts()
-                    self.assertTrue({"edit", "new"} <= set(texts), texts)
-                    self.cli("delete", *[m["id"] for m in json.loads(self.cli("list", "--json").stdout)])
-                    self.cli("lock")
+    def test_edit_saved_while_it_is_being_restored(self):
+        path = os.path.join(self.tmp, "home", "a.txt")
+        for step in ("let_go", "remove_item"):
+            self.cli("put", self.write(path, "old"))
+            self.unlock()
+            item = self.items()["a.txt"]["id"]
+            opened = self.path_of(item)
+            with self.backend() as mod, contextlib.redirect_stdout(io.StringIO()):
+                real = getattr(mod, step)
+                setattr(mod, step, lambda *a, **k: (self.write(opened, "newest"), real(*a, **k)))
+                self.assertEqual(mod.main(["restore", item]), 0)
+            self.assertEqual(self.read(path), "old")
+            self.cli("lock")
+            self.assertEqual(self.texts(), ["newest"], step)
+            self.empty_drawer()
 
     def test_original_still_open_for_writing_is_kept(self):
         path = self.write(os.path.join(self.tmp, "home", "log.txt"), "one")
@@ -604,24 +643,6 @@ class CliTest(unittest.TestCase):
             self.assertIn("still in place", self.cli("put", path).stderr)
             app.write(" two")
         self.assertEqual(self.read(path), "one two")
-
-    def test_version_kept_aside_never_replaces_a_later_one(self):
-        item = self.put_text("a.txt", "old")
-        self.unlock()
-        self.write(self.path_of(item), "first edit")
-        self.lock_failing(lambda mod: setattr(mod, "sync_one", self.full), 6)
-        with self.backend() as mod:
-            mod.recover = lambda: None  # still cannot go in
-            old, sys.stdin = sys.stdin, io.StringIO(PASSWORD + "\n")
-            try:
-                self.assertEqual(mod.main(["unlock"]), 0)
-            finally:
-                sys.stdin = old
-        self.write(self.path_of(item), "second edit")
-        self.cli("lock", check=False)
-        self.unlock()
-        texts = sorted(self.read(self.path_of(m["id"])) for m in json.loads(self.cli("list", "--json").stdout))
-        self.assertEqual(texts, ["first edit", "second edit"])
 
     def test_deleting_or_restoring_leaves_files_beside_alone(self):
         for command in ("delete", "restore"):
@@ -644,12 +665,14 @@ class CliTest(unittest.TestCase):
             self.assertEqual(mod.main(["restore", item]), 2)
         self.assertEqual(self.read(path), "edit")
 
-    def test_uninstall_stops_with_files_still_to_be_saved(self):
-        self.opened_with_work()
-        self.lock_failing(lambda mod: setattr(mod, "encrypt_stream", self.full), 7)
+    def test_uninstall_stops_if_it_cannot_lock(self):
+        item = self.put_text("a.txt", "old")
+        self.unlock()
+        path = self.path_of(item)
         self.fake_system()
-        self.assertIn("still to be saved", self.on_terminal(["uninstall"], [("[y/N]", "y")], code=2))
-        self.assertEqual(len(self.memory()), 3)
+        with self.app("", path):
+            self.assertIn("nothing was removed", self.on_terminal(["uninstall"], [("[y/N]", "y")], code=2))
+        self.assertEqual(self.read(path), "old")
 
     def test_own_copy_pasted_back_restores_outside_the_runtime(self):
         self.unlock()
@@ -811,7 +834,7 @@ class CliTest(unittest.TestCase):
             def spy(fd):
                 events.append(os.readlink("/proc/self/fd/%d" % fd))
                 fsync(fd)
-            mod.remove_item = lambda meta: (events.append("let go"), remove(meta))
+            mod.remove_item = lambda meta, **kw: (events.append("let go"), remove(meta, **kw))
             os.fsync = spy
             try:
                 with contextlib.redirect_stdout(io.StringIO()):
@@ -1098,10 +1121,7 @@ class CliTest(unittest.TestCase):
             self.assertEqual(fh.read(), before, "a refused change leaves the key alone")
 
         self.cli("unlock", input=PASSWORD + "\n")
-        self.cli("grace", "9999999999")
         self.cli("passwd", "--stdin", input=PASSWORD + "\nnuevaclave1\n")
-        self.assertFalse(os.path.exists(os.path.join(self.env["XDG_RUNTIME_DIR"], ".ogm", "grace")),
-                         "a new password ends the grace time")
         self.assertFalse(os.path.exists(key + ".part"))
         self.cli("lock")
         self.assertEqual(self.cli("unlock", input=PASSWORD + "\n", check=False).returncode, 1)
@@ -1248,6 +1268,16 @@ class CliTest(unittest.TestCase):
             text = fh.read()
         self.assertNotIn("leak.txt", text)
         self.assertIn("keep.txt", text)
+
+    def test_undo_history_that_nvim_keeps_of_opened_files(self):
+        undo = os.path.join(self.env["XDG_STATE_HOME"], "nvim", "undo")
+        item = self.put_text("a.txt", "x")
+        self.unlock()
+        ours = self.write(os.path.join(undo, self.path_of(item).replace("/", "%")), "text")
+        other = self.write(os.path.join(undo, "%home%me%b.txt"), "text")
+        self.cli("lock")
+        self.assertFalse(os.path.exists(ours))
+        self.assertTrue(os.path.exists(other))
 
 
 if __name__ == "__main__":

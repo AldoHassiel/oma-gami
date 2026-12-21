@@ -158,19 +158,18 @@ Item {
   // ---------------------------------------------------------------- crease
   Rectangle {
     id: crease
-    readonly property real thickness: drawer.service && drawer.service.graceHint ? 3 : 1
+    readonly property real thickness: 1
     width: 2 * G.BIG
     height: thickness
     antialiasing: true
-    color: drawer.service && drawer.service.graceHint ? Commons.Color.polkit.accent : Qt.rgba(0.86, 0.88, 0.92, 0.55)
+    color: Qt.rgba(0.86, 0.88, 0.92, 0.55)
     transform: Matrix4x4 { matrix: drawer.shown ? G.creaseLine(drawer.f, crease.thickness) : Qt.matrix4x4() }
   }
 
   // -------------------------------------------------------- dragging the flap
   //
   // A press on the flap drags the page: back to the corner closes and locks
-  // it, further out opens it more. Holding the press still for a moment
-  // first (the crease lights up) closes it with the grace period instead.
+  // it, further out opens it more.
   MouseArea {
     id: flapGrab
     anchors.fill: parent
@@ -194,17 +193,13 @@ Item {
       startX = mouse.x
       startY = mouse.y
       dragging = false
-      drawer.service.graceHint = false
-      if (drawer.service.unlocked) holdTimer.restart()
     }
 
     onPositionChanged: function(mouse) {
       if (!dragging) {
         if (Math.abs(mouse.x - startX) + Math.abs(mouse.y - startY) < 4) return
-        holdTimer.stop()
         dragging = drawer.service.beginPull("", 0, 0, true)
         if (!dragging) return
-        drawer.service.graceGesture = drawer.service.graceHint
       }
       // The tip keeps its distance from the grabbed point, shrinking to
       // nothing as the pointer nears the corner, so the corner can always be
@@ -220,16 +215,8 @@ Item {
     onCanceled: finish()
 
     function finish() {
-      holdTimer.stop()
       if (dragging) drawer.service.endPull()
       dragging = false
-      drawer.service.graceHint = false
-    }
-
-    Timer {
-      id: holdTimer
-      interval: 500
-      onTriggered: if (!flapGrab.dragging) drawer.service.graceHint = true
     }
   }
 
@@ -239,7 +226,7 @@ Item {
     focus: drawer.active && drawer.service.phase === "rest"
     Keys.onPressed: function(event) {
       if (event.key === Qt.Key_Escape) {
-        drawer.service.closeDrawer(false)
+        drawer.service.closeDrawer()
         event.accepted = true
       } else if (event.key === Qt.Key_V && (event.modifiers & Qt.ControlModifier)) {
         drawer.service.paste()

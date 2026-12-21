@@ -110,7 +110,7 @@ Item {
     failTimer.stop()
     phase = "closed"
     screenName = ""
-    lockNow()
+    lockNow(false)
   }
 
   // The screen the page is on went away or changed size: with nothing left to
@@ -132,6 +132,12 @@ Item {
   property string runtimePath: ""
   property bool configured: false
   property bool unlocked: false
+  // The page is shut but the drawer could not be locked: an app has files of
+  // it open (`stillOpen`, their names), or something failed. The corner says
+  // so, and it is tried again until it locks or the page is opened.
+  property bool lockWanted: false
+  property var stillOpen: []
+  property bool locking: false
   property bool statusKnown: false
   property var items: []
   // The drawer folder being looked at ("" is the top level), and what is in it:
@@ -162,14 +168,6 @@ Item {
   // The pull is grabbed on the stage (dragging the flap) rather than on the
   // corner hotspot.
   property bool grabOnStage: false
-  // The press on the flap was held still before dragging: closing it now
-  // keeps the drawer unlocked for the grace period. graceHint lights the
-  // crease while that is armed.
-  property bool graceGesture: false
-  property bool graceHint: false
-  property double graceUntil: 0
-  readonly property int graceMinutes: 10
-
   property bool passwordChecking: false
   property bool passwordError: false
   property string wallpaperUrl: ""
@@ -207,13 +205,14 @@ Item {
   }
 
   function refreshStatus(then) {
+    var turn = lockTurn
     run(["status"], function(code, out) {
       try {
         var s = JSON.parse(out)
         root.configured = !!s.configured
-        root.unlocked = !!s.unlocked
+        // Not what it was before a lock that ran meanwhile.
+        if (turn === root.lockTurn && !root.locking) root.unlocked = !!s.unlocked
         root.runtimePath = String(s.runtime || "")
-        if (s.graceUntil) root.graceUntil = Math.max(root.graceUntil, s.graceUntil * 1000)
       } catch (e) {
         console.warn("oma-gami: bad status:", out)
       }
@@ -314,33 +313,56 @@ Item {
     })
   }
 
-  function runLock() {
-    run(["lock"], function(code) {
-      if (code !== 0) root.notify(root.strings.t(code === 6 ? "notify.editsKept" : code === 7 ? "notify.lockPartial" : "notify.lockFailed"), "\u{F0026}")
-    })
-  }
+  // The drawer locks whole or not at all, and never while an app has a file of
+  // it open. So nothing here takes it for locked until the backend says so.
+  property int lockTurn: 0
+  property bool lockAgain: false
+  property bool againAnyway: false
 
-  function lockNow() {
-    unlocked = false
-    epoch++
-    listing = false
+  function lockNow(anyway) {
     unlockTurn++
     passwordChecking = false
     passwdOpen = false
+    if (locking) { lockAgain = true; againAnyway = againAnyway || !!anyway; return }
+    locking = true
+    lockTurn++
+    run(["lock", "--json"].concat(anyway ? ["--anyway"] : []), function(code, out) {
+      root.locking = false
+      if (root.lockAgain) {
+        var force = root.againAnyway
+        root.lockAgain = root.againAnyway = false
+        root.lockNow(force)
+        return
+      }
+      if (code === 0) { root.forgetDrawer(); return }
+      var names = []
+      try { names = JSON.parse(out).open } catch (e) { }
+      if (anyway) root.notify(root.strings.t(code === 6 ? "notify.writing" : "notify.lockFailed"), "\u{F0026}")
+      else if (code !== 6 && !root.lockWanted) root.notify(root.strings.t("notify.lockFailed"), "\u{F0026}")
+      root.stillOpen = names
+      root.refreshStatus(function() {
+        if (!root.unlocked) root.forgetDrawer()
+        else if (root.phase === "closed") root.lockWanted = true
+      })
+    })
+  }
+
+  function forgetDrawer() {
+    unlocked = false
+    lockWanted = false
+    stillOpen = []
+    epoch++
+    listing = false
     items = []
     currentFolder = ""
     paths = ({})
-    graceUntil = 0
-    graceTimer.stop()
-    runLock()
   }
 
   // ------------------------------------------------------------- gestures
-  function now() { return Date.now() }
-
   function beginPull(name, w, h, onStage) {
     if (shell && shell.sessionLocked) return false
     if (!allowed) return false
+    if (!onStage && locking) return false
     if (!onStage && phase !== "closed" && phase !== "lift") return false
     settle.stop()
     if (!onStage) {
@@ -349,15 +371,10 @@ Item {
       screenH = h
       px = w
       py = 0
-      graceGesture = false
       passwordError = false
-      // Before anything is drawn: the timer does not run while the computer
-      // sleeps, so the 10 minutes may be long over.
-      if (unlocked && graceUntil <= now()) lockNow()
-      refreshStatus(function() {
-        if (root.unlocked && root.graceUntil <= root.now()) root.lockNow()
-        if (root.unlocked) root.loadItems()
-      })
+      // Still unlocked, it opens as it was.
+      lockWanted = false
+      refreshStatus(function() { if (root.unlocked) root.loadItems() })
     }
     grabOnStage = !!onStage
     phase = "pull"
@@ -382,7 +399,7 @@ Item {
     grabOnStage = false
     var d = fold.d
     if (d < closeDistance) {
-      closeDrawer(graceGesture)
+      closeDrawer()
     } else if (!unlocked) {
       var stop = G.clampPull(screenW, px + (px - screenW) * 4, py * 5, lockStop)
       settleTo(stop.x, stop.y, "prompt")
@@ -392,20 +409,13 @@ Item {
     } else {
       phase = "rest"
     }
-    graceGesture = false
   }
 
-  function closeDrawer(withGrace) {
+  function closeDrawer() {
     passwordChecking = false
     unlockTurn++
     settleTo(screenW, 0, "closed", function() {
-      if (withGrace && root.unlocked) {
-        root.graceUntil = root.now() + root.graceMinutes * 60 * 1000
-        root.run(["grace", String(Math.floor(root.graceUntil / 1000))])
-        root.armGrace()
-      } else if (root.unlocked || root.configured) {
-        root.lockNow()
-      }
+      if (root.unlocked || root.configured) root.lockNow(false)
       root.screenName = ""
       root.refreshWallpaper()
     })
@@ -471,7 +481,7 @@ Item {
       if (turn !== root.unlockTurn) {
         // Called off while it was being checked: it may have unlocked after
         // the lock that followed.
-        if (code === 0 && !root.unlocked) root.runLock()
+        if (code === 0) root.lockNow(false)
         return
       }
       root.passwordChecking = false
@@ -513,9 +523,6 @@ Item {
       root.passwdBusy = false
       if (code === 0) {
         root.passwdOpen = false
-        // A new password ends the 10 minutes without one.
-        root.graceUntil = 0
-        graceTimer.stop()
         root.notify(root.strings.t("passwd.done"), "\u{F0773}")
       } else {
         root.passwdError = code === 1 ? "wrong" : code === 5 ? "weak" : "failed"
@@ -525,7 +532,7 @@ Item {
 
   function cancelPrompt() {
     passwordError = false
-    closeDrawer(false)
+    closeDrawer()
   }
 
   // A wrong password shows for a moment, then the page goes back.
@@ -534,33 +541,13 @@ Item {
     interval: 650
     onTriggered: {
       root.passwordError = false
-      if (root.phase === "prompt") root.closeDrawer(false)
+      if (root.phase === "prompt") root.closeDrawer()
     }
   }
 
   function openSetup() {
     Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", "'" + root.cli.replace(/'/g, "'\\''") + "' setup"])
-    if (phase !== "closed") closeDrawer(false)
-  }
-
-  // ---------------------------------------------------------------- grace
-  function armGrace() {
-    var left = graceUntil - now()
-    if (left <= 0) { graceTimer.stop(); return }
-    graceTimer.interval = Math.min(left, 2147483647)
-    graceTimer.restart()
-  }
-
-  Timer {
-    id: graceTimer
-    repeat: false
-    // With the page open nothing happens: it locks when the page goes back.
-    // Lifted for a dragged file it is not open.
-    onTriggered: {
-      var shut = root.phase === "closed" || root.phase === "lift"
-        || (root.phase === "anim" && (settle.nextPhase === "closed" || settle.nextPhase === "lift"))
-      if (root.unlocked && shut && root.graceUntil <= root.now()) root.lockNow()
-    }
+    if (phase !== "closed") closeDrawer()
   }
 
   Connections {
@@ -686,19 +673,13 @@ Item {
     })
   }
 
-  // A folder opens in place; a file opens straight from its decrypted copy
-  // when there is one, else through the backend.
+  // A folder opens in place; a file, through the backend, which notes that an
+  // app is about to have it open.
   function openItem(id) {
     var it = itemById(id)
     if (it && it.kind === "folder") { enterFolder(id); return }
     var entry = it ? apps[String(it.mime || "")] : ""
-    if (paths[id] && entry) {
-      // The copy may be gone: an app it was dragged to can have moved it.
-      Quickshell.execDetached(["sh", "-c", '[ -e "$2" ] && exec gio launch "$1" "$2"; exec "$3" open "$4"',
-                               "sh", entry, paths[id], root.cli, id])
-      return
-    }
-    run(["open", id], function(code, out) {
+    run(["open", id].concat(entry ? ["--app", entry] : []), function(code, out) {
       var path = String(out).trim()
       if (code !== 0) root.notify(root.strings.t("notify.notOpened"), "\u{F0026}")
       else if (path !== "" && root.unlocked) root.rememberPaths([id], [path])
@@ -769,12 +750,12 @@ Item {
   }
 
   // The drawer id of one of its own decrypted copies, from its path
-  // (<runtime>/open/<id>/<name>), or "".
+  // (<runtime>/open/<unlock>/<id>/<name>), or "".
   function idOfOwnFile(url) {
     if (!isOwnFile(url)) return ""
     var rest = decodeUrl(url).substring(("file://" + runtimePath + "/").length)
     var parts = rest.split("/")
-    return parts.length >= 3 && parts[0] === "open" ? parts[1] : ""
+    return parts.length >= 4 && parts[0] === "open" ? parts[2] : ""
   }
 
   // A new, empty file made right in the drawer, then opened to write in it.
@@ -809,17 +790,22 @@ Item {
   }
 
   // Edits saved in an opened copy go back into the drawer every few seconds
-  // (and always when it locks).
+  // (and always when it locks). Shut and waiting to lock, it tries to.
   property bool syncing: false
+  property bool syncFailed: false
   Timer {
     interval: 4000
     repeat: true
-    running: root.unlocked && Object.keys(root.paths).length > 0
+    running: root.unlocked && (root.lockWanted || Object.keys(root.paths).length > 0)
     onTriggered: {
+      if (root.lockWanted) { if (!root.locking) root.lockNow(false); return }
       if (root.syncing) return
       root.syncing = true
       root.run(["sync", "--json"], function(code, out) {
         root.syncing = false
+        // Said once, not every few seconds. 3: it was locked meanwhile.
+        if (code !== 0 && code !== 3 && !root.syncFailed) root.notify(root.strings.t("notify.notSynced"), "\u{F0026}")
+        root.syncFailed = code !== 0 && code !== 3
         var changed = []
         try { changed = JSON.parse(out) } catch (e) { }
         if (code === 0 && changed.length > 0 && root.phase !== "closed") root.loadItems()
@@ -832,7 +818,7 @@ Item {
       if (code === 0) {
         try { root.notify(root.strings.t("notify.restored").arg(JSON.parse(out)[0]), "\u{F0450}") } catch (e) { }
       } else {
-        root.notify(root.strings.t("notify.notRestored"), "\u{F0026}")
+        root.notify(root.strings.t(code === 6 ? "notify.inUse" : "notify.notRestored"), "\u{F0026}")
       }
       root.loadItems()
     })
@@ -853,15 +839,14 @@ Item {
     function state(): string {
       return JSON.stringify({ phase: root.phase, unlocked: root.unlocked, configured: root.configured,
                               d: Math.round(root.fold.d || 0), items: root.items.length,
-                              graceLeft: Math.max(0, Math.round((root.graceUntil - Date.now()) / 1000)),
+                              lockWanted: root.lockWanted, stillOpen: root.stillOpen,
                               wallpaper: root.wallpaperUrl })
     }
-    function close(): string { root.closeDrawer(false); return "ok" }
+    function close(): string { root.closeDrawer(); return "ok" }
     function lock(): string { root.slam(); return "ok" }
     function enter(id: string): string { if (id === "") root.currentFolder = ""; else root.enterFolder(id); return root.currentFolder }
     function passwd(): string { root.openPasswd(); return root.passwdOpen ? "open" : "unavailable" }
     function version(): string { return root.manifest && root.manifest.version ? String(root.manifest.version) : "dev" }
-    function hint(on: bool): string { root.graceHint = on; return "ok" }
     function refresh(): string { root.refreshStatus(function() { root.loadItems() }); return "ok" }
     function preview(x: real, y: real): string { return previewPhase(x, y, "rest") }
     function previewPhase(x: real, y: real, phase: string): string {
@@ -869,8 +854,8 @@ Item {
       if (!s) return "no screen"
       if (root.shell && root.shell.sessionLocked) return "locked"
       if (["rest", "prompt", "pull", "lift"].indexOf(phase) === -1) return "no such phase"
-      if (root.unlocked && root.phase === "closed" && root.graceUntil <= root.now()) root.lockNow()
       settle.stop()
+      root.lockWanted = false
       if (root.phase === "closed") root.captureRequested(String(s.name))
       root.screenName = String(s.name)
       root.screenW = s.width
@@ -892,8 +877,7 @@ Item {
   Component.onCompleted: {
     refreshWallpaper()
     refreshStatus(function() {
-      if (root.unlocked && root.graceUntil > root.now()) root.armGrace()
-      else if (root.unlocked) root.lockNow()
+      if (root.unlocked) root.lockNow(false)
     })
   }
 }

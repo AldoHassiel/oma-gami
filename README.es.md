@@ -60,8 +60,7 @@ Lo demás que usa (Python, `grim`, `slurp`, `wl-clipboard`) viene con Omarchy.
 | Haz esto | Y |
 | --- | --- |
 | Doble clic en la esquina, mantén y arrastra | La hoja se dobla siguiendo al cursor. Un poco para lo más reciente, hasta el fondo para verlo todo |
-| Arrastra la hoja de vuelta a la esquina, o `Esc` | Cierra **y bloquea** |
-| Mantén pulsada la hoja quieta medio segundo (se ilumina el filo) y arrástrala de vuelta | Cierra, con **10 minutos** sin contraseña |
+| Arrastra la hoja de vuelta a la esquina, o `Esc` | Cierra **y bloquea**, salvo que tengas un archivo abierto |
 | Arrastra archivos o carpetas a la esquina | Se cifran y se borran los originales |
 | Arrastra una imagen o un enlace desde el navegador | Se descarga directo al cajón |
 | `Ctrl+V` con la hoja abierta | Guarda la imagen o el texto del portapapeles |
@@ -71,7 +70,17 @@ Lo demás que usa (Python, `grim`, `slurp`, `wl-clipboard`) viene con Omarchy.
 | Clic derecho en un archivo | Abrir, restaurar a donde estaba, eliminar |
 | Clic derecho en la parte vacía | Nueva carpeta, documento o nota, pegar, cambiar la contraseña y elegir si el pliegue muestra tus ventanas o solo el fondo |
 
-Bloquear la pantalla o cerrar la sesión siempre bloquea el cajón. Guarda antes lo que tengas abierto: una vez bloqueado, sus copias en memoria ya no existen y lo que una aplicación guarde después puede perderse. Los archivos nuevos que guardes junto a uno abierto entran en el cajón al bloquear, también los temporales que deje ahí una aplicación.
+### Archivos que tienes abiertos
+
+El cajón no se bloquea mientras vea que una aplicación tiene abierto uno de sus archivos. La hoja se pliega igual, y en la esquina queda un candado abierto con el nombre del archivo. Ciérralo y el cajón se bloquea solo en unos segundos. Hasta entonces **no está bloqueado**: cualquiera puede abrir la esquina sin contraseña.
+
+Al pasar el cursor, el candado ofrece *Bloquear igualmente*, por si tienes prisa o da por abierto un archivo que no lo está: algunas aplicaciones, como LibreOffice, cuentan hasta que sales de ellas. Lo que no hubieras guardado en la aplicación se puede perder. Si después la aplicación no puede guardar, no la cierres: abre otra vez el archivo desde el cajón y copia tu texto.
+
+Al bloquear la pantalla, también al suspender, pasa lo mismo: sin nada abierto, el cajón se bloquea; con archivos abiertos, se guarda lo que ya hayas guardado tú y todo se queda como estaba. Así que cierra tus archivos antes de irte.
+
+No puede ver todas las aplicaciones: las que abren el archivo en una ventana que ya estaba en marcha, como algunos editores de código, y las de Flatpak pueden pasar desapercibidas. Entonces el cajón se bloquea con el archivo abierto. Lo que ya habías guardado está a salvo; si vuelves a guardar, la aplicación da un error, y no queda nada descifrado.
+
+Los archivos nuevos que guardes junto a uno abierto entran en el cajón al bloquear, también los temporales que deje ahí una aplicación.
 
 ### Desde la terminal
 
@@ -94,8 +103,13 @@ oma-gami passwd                   # cambiar la contraseña
 - Con el cajón desbloqueado, la clave y los archivos que abres están en `$XDG_RUNTIME_DIR`, en memoria. Al bloquear se borran. Hasta entonces, los programas que corren con tu usuario pueden leerlos, y si falta memoria o el equipo hiberna, el sistema puede escribirlos en la swap; el cifrado de disco completo lo cubre.
 - **Instantáneas.** Un archivo que ya estaba en tu disco puede seguir en instantáneas anteriores de btrfs después de meterlo en el cajón. Pegar, arrastrar desde el navegador y la captura directa no tocan el disco: úsalos para lo más delicado. Las instantáneas que incluyan `/var/lib` también pueden conservar la clave antigua cuando cambias la contraseña, y la contraseña vieja la sigue abriendo.
 - Los SSD y btrfs no garantizan un borrado seguro, así que no se promete.
-- Se quitan las miniaturas y las entradas de archivos recientes de lo que metes. Lo que cada aplicación guarde por su cuenta queda fuera de alcance.
-- Al bloquear, un archivo solo se borra de la memoria cuando ya está a salvo en el cajón. Si el disco está lleno, lo que no se pueda guardar se queda cifrado en memoria y entra al volver a desbloquear; si la memoria también está llena, se queda ahí sin cifrar y el cajón te avisa de que no se bloqueó del todo. Si reinicias antes de desbloquear, se pierde.
+- Se quitan las miniaturas y las entradas de archivos recientes de lo que metes. Lo que cada aplicación guarde por su cuenta queda fuera de alcance. nvim, por ejemplo, tiene en disco un archivo de intercambio mientras editas, y el historial de deshacer hasta que se bloquea el cajón. Para evitar ambos con los archivos del cajón, añade esto a `~/.config/nvim/init.lua`:
+
+  ```lua
+  vim.cmd("autocmd BufReadPre,BufNewFile /run/user/*/.ogm/open/* setlocal noswapfile noundofile")
+  ```
+- El bloqueo termina entero o no cambia nada. Un archivo solo sale de la memoria cuando ya está a salvo en el cajón; si alguno no se puede guardar, por ejemplo porque el disco está lleno, el cajón sigue desbloqueado con todo en su sitio, te avisa y lo sigue intentando.
+- Lo que guardas en un archivo abierto entra en el cajón en unos segundos. El texto que no has guardado solo está en la aplicación, y se pierde si cierras la sesión o se apaga el equipo.
 - No ha pasado una auditoría independiente. Ten una copia de seguridad de lo que no puedas perder.
 
 ## Desinstalación
@@ -115,7 +129,7 @@ Quita el comando, el atajo de captura y su línea en `hyprland.lua` si los añad
 | `~/.local/state/oma-gami/settings.json` | Sus propios ajustes |
 | `~/.config/omarchy/shell.json` | Solo si dejas que mueva la barra, con `omarchy bar position` |
 | `~/.config/hypr/oma-gami.lua` y una línea `require` en `hyprland.lua` | Solo si aceptas el atajo de captura |
-| `~/.cache/thumbnails`, `~/.local/share/recently-used.xbel` | Quita los rastros de lo que entra en el cajón |
+| `~/.cache/thumbnails`, `~/.local/share/recently-used.xbel`, `~/.local/state/nvim/{undo,backup}` | Quita los rastros de lo que entra en el cajón o se abre desde él |
 
 ## Desarrollo
 
@@ -125,7 +139,7 @@ OMA_GAMI_REAL_AGE=1 python3 -m unittest discover -s tests   # con el de verdad
 node tests/geometry.test.mjs && node tests/layout.test.mjs  # el pliegue y la cuadrícula
 ```
 
-`Service.qml` tiene el estado y los gestos, `Corner.qml` las ventanas de cada pantalla, `Drawer.qml` el pliegue (dos semiplanos recortados y un reflejo, sin shaders) y `bin/oma-gami` el cifrado, en Python con la biblioteca estándar. Si enlazas una copia del repositorio en la carpeta de plugins, ejecuta `omarchy-restart-shell` después de cambiar el QML.
+`Service.qml` tiene el estado y los gestos, `Corner.qml` las ventanas de cada pantalla, `StillOpen.qml` el candado, `Drawer.qml` el pliegue (dos semiplanos recortados y un reflejo, sin shaders) y `bin/oma-gami` el cifrado, en Python con la biblioteca estándar. Si enlazas una copia del repositorio en la carpeta de plugins, ejecuta `omarchy-restart-shell` después de cambiar el QML.
 
 ## Créditos
 

@@ -91,7 +91,8 @@ Scope {
           if (Math.abs(mouse.x - startX) + Math.abs(mouse.y - startY) < 4) return
           var s = corner.modelData
           pulling = corner.service.beginPull(corner.screenName, s.width, s.height, false)
-          if (!pulling) { armed = false; return }
+          // While it is being locked, a moment, the pull waits.
+          if (!pulling) { armed = corner.service.locking; return }
         }
         var p = screenPoint(mouse)
         corner.service.movePull(p.x, p.y)
@@ -128,6 +129,8 @@ Scope {
       }
     }
   }
+
+  StillOpen { service: corner.service; screen: corner.modelData }
 
   // --------------------------------------------------------------- stage
   PanelWindow {

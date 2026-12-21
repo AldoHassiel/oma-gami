@@ -17,7 +17,6 @@
   "notify.failed": "Could not store it",
   "notify.unset": "Set up the drawer first: double-click the corner, hold and pull",
   "notify.restored": "Restored to %1",
-  "notify.graceOver": "The grace period is over: the drawer will lock when you close it.",
   "count": {
     "one": "%1 item",
     "other": "%1 items"
@@ -54,7 +53,13 @@
   "notify.notOpened": "Could not open it",
   "notify.notRestored": "Could not restore it. It is still in the drawer.",
   "notify.notDeleted": "Could not delete it",
-  "notify.editsKept": "Some files could not be saved: is the disk full? They are kept encrypted in memory and go in the next time you unlock. Do that before you restart.",
-  "notify.lockPartial": "The drawer is NOT fully locked: some files could not be saved or encrypted and are still decrypted in memory. Free some space and unlock again to save them, before you restart.",
-  "notify.lockFailed": "The drawer could not lock. Run “oma-gami lock” in a terminal to see why."
+  "notify.lockFailed": "The drawer is NOT locked, and nothing was lost: is the disk full? It keeps trying. Run “oma-gami lock” in a terminal to see why.",
+  "notify.inUse": "An app has it open. Close it there first; it is still in the drawer.",
+  "notify.writing": "The drawer is still unlocked: an app is holding a file open to write to it. Close it there.",
+  "still.one": "Still unlocked: %1 is open",
+  "still.more": "Still unlocked: %1 and %2 more are open",
+  "still.failed": "The drawer is still unlocked",
+  "still.anyway": "Lock anyway",
+  "still.sure": "What you have not saved may be lost. Lock?",
+  "notify.notSynced": "An edit could not be stored: is the disk full? It is only in memory for now, and it keeps trying. Do not restart yet."
 }

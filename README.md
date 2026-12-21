@@ -60,8 +60,7 @@ Everything else it uses (Python, `grim`, `slurp`, `wl-clipboard`) comes with Oma
 | Do this | And |
 | --- | --- |
 | Double-click the corner, hold and drag | The page folds, following the pointer. Pull a little for the newest files, all the way down for everything |
-| Drag the page back to the corner, or `Esc` | Closes **and locks** |
-| Hold the page still for half a second (its edge lights up), then drag it back | Closes, with **10 minutes** without a password |
+| Drag the page back to the corner, or `Esc` | Closes **and locks**, unless you have a file open |
 | Drag files or folders to the corner | They are encrypted and the originals deleted |
 | Drag an image or a link from the browser | Downloads it straight into the drawer |
 | `Ctrl+V` with the page open | Stores the image or text on the clipboard |
@@ -71,7 +70,17 @@ Everything else it uses (Python, `grim`, `slurp`, `wl-clipboard`) comes with Oma
 | Right click a file | Open, restore to where it came from, delete |
 | Right click the empty part | New folder, text document or note, paste, change the password, and choose whether the fold shows your windows or only the wallpaper |
 
-Locking the screen or logging out always locks the drawer. Save your open files first: once the drawer is locked, its copies in memory are gone, and what an app saves later may be lost. New files saved next to an opened one go into the drawer when it locks, including the temporary ones an app leaves there.
+### Files you have open
+
+The drawer does not lock while it can see that an app has one of its files open. The page folds back all the same, and an open padlock stays in the corner with the name of the file. Close the file and the drawer locks by itself within a few seconds. Until then it is **not locked**: anyone can open the corner without the password.
+
+Under the pointer, the padlock offers _Lock anyway_, for when you are in a hurry or it takes a file for open that is not: some apps, like LibreOffice, count until you quit them. What you had not saved in the app may be lost. If the app then cannot save, do not close it: open the file from the drawer again and copy your text over.
+
+Locking the screen, also on suspend, works the same: with nothing open the drawer locks; with files open, what you have saved is stored and everything stays as it was. So close your files before you walk away.
+
+It cannot see every app: those that open files inside a window that was already running, as some code editors do, and Flatpak apps may go unnoticed. The drawer then locks with the file open. What you had saved is stored; the app gets an error if you save again, and nothing decrypted is left behind.
+
+New files saved next to an opened one go into the drawer when it locks, including the temporary ones an app leaves there.
 
 ### From the terminal
 
@@ -94,8 +103,13 @@ oma-gami passwd                   # change the password
 - While the drawer is unlocked, the key and the files you open are in `$XDG_RUNTIME_DIR`, in memory. Locking wipes them. Programs running as you can read them until then, and if the computer runs short of memory or hibernates, the system may write them to swap; full-disk encryption covers that.
 - **Snapshots.** A file that was already on your disk may remain in older btrfs snapshots after it is moved into the drawer. Pasting, dragging from the browser and direct screenshots never touch the disk, so use those for what matters most. Snapshots that include `/var/lib` may also keep the old key after you change the password, and the old password still opens it.
 - SSDs and btrfs give no guarantee of secure deletion, so none is promised.
-- Thumbnails and recent-file entries of what goes in are removed. What each app keeps on its own is out of reach.
-- Locking deletes a file from memory only once it is safely in the drawer. If the disk is full, what cannot be saved stays encrypted in memory and goes in on the next unlock; if memory is full too, it stays there decrypted and the drawer tells you it did not lock fully. A restart before you unlock again loses it.
+- Thumbnails and recent-file entries of what goes in are removed. What each app keeps on its own is out of reach. nvim, for one, keeps a swap file on disk while you edit, and the undo history until the drawer locks. To avoid both for the drawer's files, add this to `~/.config/nvim/init.lua`:
+
+  ```lua
+  vim.cmd("autocmd BufReadPre,BufNewFile /run/user/*/.ogm/open/* setlocal noswapfile noundofile")
+  ```
+- Locking finishes or changes nothing. A file leaves memory only once it is safely in the drawer; if one cannot be stored, because the disk is full, say, the drawer stays unlocked with everything in place, tells you and keeps trying.
+- What you save in an open file goes into the drawer within a few seconds. Text you have not saved is only in the app, and is lost if you log out or the computer turns off.
 - It has had no independent audit. Keep a backup of anything you cannot lose.
 
 ## Uninstall
@@ -115,7 +129,7 @@ Removes the command, the screenshot key and its line in `hyprland.lua` if you ad
 | `~/.local/state/oma-gami/settings.json` | Its own settings |
 | `~/.config/omarchy/shell.json` | Only if you let setup move the bar, through `omarchy bar position` |
 | `~/.config/hypr/oma-gami.lua` and one `require` line in `hyprland.lua` | Only if you accept the screenshot key |
-| `~/.cache/thumbnails`, `~/.local/share/recently-used.xbel` | Removes the traces of files that go into the drawer |
+| `~/.cache/thumbnails`, `~/.local/share/recently-used.xbel`, `~/.local/state/nvim/{undo,backup}` | Removes the traces of files that go into the drawer or are opened from it |
 
 ## Development
 
@@ -125,7 +139,7 @@ OMA_GAMI_REAL_AGE=1 python3 -m unittest discover -s tests   # with the real one
 node tests/geometry.test.mjs && node tests/layout.test.mjs  # the fold and the grid
 ```
 
-`Service.qml` holds the state and gestures, `Corner.qml` the windows of each screen, `Drawer.qml` the fold (two clipped half-planes and a reflection, no shaders) and `bin/oma-gami` the encryption, in standard-library Python. If you link a checkout into the plugins folder, run `omarchy-restart-shell` after changing the QML.
+`Service.qml` holds the state and gestures, `Corner.qml` the windows of each screen, `StillOpen.qml` the padlock, `Drawer.qml` the fold (two clipped half-planes and a reflection, no shaders) and `bin/oma-gami` the encryption, in standard-library Python. If you link a checkout into the plugins folder, run `omarchy-restart-shell` after changing the QML.
 
 ## Credits
 

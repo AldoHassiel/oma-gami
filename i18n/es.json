@@ -17,7 +17,6 @@
   "notify.failed": "No se pudo guardar",
   "notify.unset": "Configura el cajón primero: doble clic en la esquina, mantén y tira",
   "notify.restored": "Restaurado en %1",
-  "notify.graceOver": "Se acabó el margen: el cajón se bloqueará al cerrarlo.",
   "count": {
     "one": "%1 elemento",
     "other": "%1 elementos"
@@ -54,7 +53,13 @@
   "notify.notOpened": "No se pudo abrir",
   "notify.notRestored": "No se pudo restaurar. Sigue en el cajón.",
   "notify.notDeleted": "No se pudo borrar",
-  "notify.editsKept": "Algunos archivos no se pudieron guardar: ¿está lleno el disco? Siguen cifrados en memoria y entrarán cuando vuelvas a desbloquear. Hazlo antes de reiniciar.",
-  "notify.lockPartial": "El cajón NO está del todo bloqueado: algunos archivos no se pudieron guardar ni cifrar y siguen descifrados en memoria. Libera espacio y vuelve a desbloquear para guardarlos, antes de reiniciar.",
-  "notify.lockFailed": "El cajón no se pudo bloquear. Ejecuta «oma-gami lock» en una terminal para ver por qué."
+  "notify.lockFailed": "El cajón NO se ha bloqueado y no se ha perdido nada: ¿está lleno el disco? Lo sigue intentando. Ejecuta «oma-gami lock» en una terminal para ver por qué.",
+  "notify.inUse": "Una aplicación lo tiene abierto. Ciérralo ahí primero; sigue en el cajón.",
+  "notify.writing": "El cajón sigue sin bloquear: una aplicación tiene un archivo abierto para escribir en él. Ciérralo ahí.",
+  "still.one": "Sin bloquear: %1 está abierto",
+  "still.more": "Sin bloquear: %1 y %2 más están abiertos",
+  "still.failed": "El cajón sigue sin bloquear",
+  "still.anyway": "Bloquear igualmente",
+  "still.sure": "Lo que no hayas guardado se puede perder. ¿Bloquear?",
+  "notify.notSynced": "Una edición no se pudo guardar: ¿está lleno el disco? De momento solo está en memoria y lo sigue intentando. No reinicies todavía."
 }
