@@ -1,0 +1,1537 @@
+#!/usr/bin/python3
+"""oma-gami: encrypted drawer behind the top-right corner of the desktop.
+
+Storage model (see .claude/skills/oma-gami/SKILL.md):
+
+  <store>/pub        age recipient (public key), plain text
+  <store>/key        age identity, encrypted with the drawer password (scrypt)
+  <store>/d/<id>     file contents, encrypted to the recipient
+  <store>/i/<id>     metadata (name, origin, date, size, mime), encrypted
+                     separately to the recipient
+
+Putting things in only needs the public key, so it never asks for the
+password. Listing, opening and taking things out need the identity, which
+`unlock` decrypts into $XDG_RUNTIME_DIR (tmpfs) and `lock` wipes.
+
+Exit codes: 0 ok, 1 wrong password, 2 error, 3 locked, 4 not set up.
+"""
+
+import datetime as dt
+import importlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+
+class _Lazy:
+    """A module imported on first use: most commands need few of them, and
+    every command pays Python's start-up."""
+
+    def __init__(self, name):
+        self._name = name
+        self._module = None
+
+    def __getattr__(self, attr):
+        if self._module is None:
+            self._module = importlib.import_module(self._name)
+        return getattr(self._module, attr)
+
+
+base64 = _Lazy("base64")
+getpass = _Lazy("getpass")
+hashlib = _Lazy("hashlib")
+mimetypes = _Lazy("mimetypes")
+pty = _Lazy("pty")
+secrets = _Lazy("secrets")
+select = _Lazy("select")
+tempfile = _Lazy("tempfile")
+ET = _Lazy("xml.etree.ElementTree")
+
+
+class _LazyUrllib:
+    parse = _Lazy("urllib.parse")
+
+
+urllib = _LazyUrllib()
+
+DEFAULT_STORE = "/var/lib/ogm"
+EXIT_OK, EXIT_WRONG, EXIT_ERR, EXIT_LOCKED, EXIT_UNSET, EXIT_WEAK = 0, 1, 2, 3, 4, 5
+MIN_PASSWORD = 8
+CHUNK = 1 << 16
+PREVIEW_LIMIT = 24 * 1024 * 1024
+PREVIEW_TOTAL = 256 * 1024 * 1024
+
+SPANISH = os.environ.get("LANG", "").startswith("es") or os.environ.get("LANGUAGE", "").startswith("es")
+
+MSG = {
+    "need_age": ("age is not installed. Install it with: sudo pacman -S age",
+                 "age no está instalado. Instálalo con: sudo pacman -S age"),
+    "already": ("The drawer is already set up in %s.",
+                "El cajón ya está configurado en %s."),
+    "create_store": ("Creating the store in %s (asks for sudo once)…",
+                     "Creando el almacén en %s (pide sudo una sola vez)…"),
+    "which_pw": ("Which password should open the drawer?\n"
+                 "  1) One of its own (safer: knowing your login does not open it)\n"
+                 "  2) The same one you use for sudo and your login\n"
+                 "Choose [1]: ",
+                 "¿Qué contraseña abrirá el cajón?\n"
+                 "  1) Una propia (más seguro: saber la de tu sesión no lo abre)\n"
+                 "  2) La misma que usas para sudo y tu sesión\n"
+                 "Elige [1]: "),
+    "warn": ("There is NO way to recover it: if you forget it, everything inside is lost.",
+             "NO hay forma de recuperarla: si la olvidas, se pierde todo lo que haya dentro."),
+    "warn_same": ("The drawer keeps this password even if you change your login's later.\n"
+                  "To match them again, use Change password in the drawer's menu.",
+                  "El cajón conserva esta contraseña aunque luego cambies la de tu sesión.\n"
+                  "Para igualarlas otra vez, usa Cambiar contraseña en el menú del cajón."),
+    "sudo_pw": ("Your sudo password: ", "Tu contraseña de sudo: "),
+    "sudo_wrong": ("That is not your sudo password. Try again.", "Esa no es tu contraseña de sudo. Prueba otra vez."),
+    "sudo_short": ("Note: it has fewer than 8 characters, which is weak for encryption.",
+                   "Aviso: tiene menos de 8 caracteres, poco para un cifrado."),
+    "pw1": ("New drawer password: ", "Nueva contraseña del cajón: "),
+    "pw2": ("Repeat it: ", "Repítela: "),
+    "pw_mismatch": ("They don't match. Try again.", "No coinciden. Prueba otra vez."),
+    "pw_short": ("Use at least 8 characters.", "Usa al menos 8 caracteres."),
+    "done": ("Ready. Double-click the top-right corner, hold the second click and pull down.",
+             "Listo. Haz doble clic en la esquina superior derecha, mantén el segundo y tira hacia abajo."),
+    "pw_current": ("Current password: ", "Contraseña actual: "),
+    "wrong": ("Wrong password.", "Contraseña incorrecta."),
+    "locked": ("The drawer is locked. Open it from the corner first, or run: oma-gami unlock",
+               "El cajón está bloqueado. Ábrelo desde la esquina o ejecuta: oma-gami unlock"),
+    "unset": ("The drawer is not set up. Run: oma-gami setup",
+              "El cajón no está configurado. Ejecuta: oma-gami setup"),
+    "snapshots": ("%s was on disk: older btrfs snapshots may still hold it.",
+                  "%s estaba en el disco: puede seguir en instantáneas anteriores de btrfs."),
+    "changed": ("Password changed.", "Contraseña cambiada."),
+    "get_age": ("oma-gami encrypts with age, which is not installed. Installing it (asks for sudo)…",
+                "oma-gami cifra con age, que no está instalado. Instalándolo (pide sudo)…"),
+    "yes_no": (" [Y/n] ", " [S/n] "),
+    "no_yes": (" [y/N] ", " [s/N] "),
+    "ask_bar": ("The drawer lives in the top-right corner and only works with the bar at the bottom.\n"
+                "Yours is elsewhere (%s). Move it to the bottom?",
+                "El cajón está en la esquina superior derecha y solo funciona con la barra abajo.\n"
+                "La tuya está en otro lado (%s). ¿Moverla abajo?"),
+    "bar_later": ("Left as it is. The drawer waits until you run: omarchy bar position bottom",
+                  "Se queda como está. El cajón espera hasta que ejecutes: omarchy bar position bottom"),
+    "ask_key": ("Add SUPER + ALT + PRINT to take a screenshot straight into the drawer?\n"
+                "(writes ~/.config/hypr/oma-gami.lua and one line in hyprland.lua)",
+                "¿Añadir SUPER + ALT + IMPR PANT para capturar directamente al cajón?\n"
+                "(crea ~/.config/hypr/oma-gami.lua y añade una línea a hyprland.lua)"),
+    "un_what": ("This removes the oma-gami command, the screenshot key if you added it, its settings and the plugin.",
+                "Esto quita el comando oma-gami, el atajo de captura si lo añadiste, sus ajustes y el plugin."),
+    "ask_un": ("Uninstall oma-gami?", "¿Desinstalar oma-gami?"),
+    "ask_store": ("The drawer in %s holds %d item(s), counting folders. Delete them too? This cannot be undone.",
+                  "El cajón de %s tiene %d elemento(s), contando carpetas. ¿Borrarlos también? No se puede deshacer."),
+    "store_kept": ("Kept %s: install oma-gami again and your password still opens it.",
+                   "Se conserva %s: si vuelves a instalar oma-gami, tu contraseña lo seguirá abriendo."),
+    "store_gone": ("Deleted %s (sudo, because its parent folder belongs to root).",
+                   "Borrado %s (con sudo, porque la carpeta que lo contiene es de root)."),
+    "pw_same": ("The new password is the current one.", "La nueva es igual a la actual."),
+}
+
+
+def t(key, *args):
+    text = MSG[key][1 if SPANISH else 0]
+    return text % args if args else text
+
+
+class Fail(Exception):
+    def __init__(self, message, code=EXIT_ERR):
+        super().__init__(message)
+        self.code = code
+
+
+# ------------------------------------------------------------------ paths
+
+def store_dir():
+    return os.environ.get("OMA_GAMI_STORE") or DEFAULT_STORE
+
+
+def runtime_dir():
+    base = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
+    return os.path.join(base, "." + os.path.basename(store_dir().rstrip("/")))
+
+
+def p_store(*parts):
+    return os.path.join(store_dir(), *parts)
+
+
+def p_run(*parts):
+    return os.path.join(runtime_dir(), *parts)
+
+
+def configured():
+    return os.path.isfile(p_store("key")) and os.path.isfile(p_store("pub"))
+
+
+def unlocked():
+    return os.path.isfile(p_run("id"))
+
+
+def ensure_runtime():
+    path = runtime_dir()
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
+
+
+def require_configured():
+    if not configured():
+        raise Fail(t("unset"), EXIT_UNSET)
+
+
+def require_unlocked():
+    require_configured()
+    if not unlocked():
+        raise Fail(t("locked"), EXIT_LOCKED)
+
+
+def valid_id(value):
+    if not re.fullmatch(r"[a-z2-7]{20}", value or ""):
+        raise Fail("invalid id: %r" % value)
+    return value
+
+
+def new_id():
+    while True:
+        value = base64.b32encode(secrets.token_bytes(15)).decode().lower()[:20]
+        if not os.path.exists(p_store("d", value)):
+            return value
+
+
+def safe_name(name):
+    name = os.path.basename(str(name or "").replace("\0", "")).strip() or "file"
+    if name in (".", ".."):
+        name = "file"
+    return name[:200]
+
+
+# -------------------------------------------------------------------- age
+
+def age_bin(name="age"):
+    path = shutil.which(name)
+    if not path:
+        raise Fail(t("need_age"))
+    return path
+
+
+def recipient():
+    with open(p_store("pub")) as fh:
+        value = fh.read().strip()
+    if not value.startswith("age1"):
+        raise Fail("corrupt public key")
+    return value
+
+
+def age_tty(args, passphrase, timeout=90):
+    """Run age on a pseudo-terminal, answering its passphrase prompts.
+
+    age only reads passphrases from the terminal, never from stdin, so the
+    passphrase never reaches argv, the environment or a file this way.
+    """
+    binary = age_bin()
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.execv(binary, [binary] + args)
+        finally:
+            os._exit(127)
+    output = b""
+    pending = b""
+    answered = 0
+    deadline = time.time() + timeout
+    try:
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                os.kill(pid, 9)
+                raise Fail("age timed out")
+            ready, _, _ = select.select([fd], [], [], min(remaining, 0.5))
+            if not ready:
+                continue
+            try:
+                data = os.read(fd, 4096)
+            except OSError:
+                break
+            if not data:
+                break
+            output += data
+            pending += data
+            if b"passphrase" in pending.lower() and pending.rstrip().endswith(b":"):
+                if answered >= 2:
+                    os.kill(pid, 9)
+                    break
+                os.write(fd, passphrase.encode() + b"\n")
+                answered += 1
+                pending = b""
+    finally:
+        os.close(fd)
+    _, status = os.waitpid(pid, 0)
+    code = os.waitstatus_to_exitcode(status)
+    return code, output.decode(errors="replace")
+
+
+def encrypt_stream(source, dest_path, pad=True):
+    """Encrypt a readable binary stream to dest_path. Returns (size, head)."""
+    tmp = dest_path + ".part"
+    with open(tmp, "wb") as out:
+        proc = subprocess.Popen([age_bin(), "-r", recipient()], stdin=subprocess.PIPE, stdout=out)
+        size = 0
+        head = b""
+        try:
+            while True:
+                chunk = source.read(CHUNK)
+                if not chunk:
+                    break
+                if len(head) < 8192:
+                    head += chunk[: 8192 - len(head)]
+                size += len(chunk)
+                proc.stdin.write(chunk)
+            if pad:
+                # Pad to a bucket so the blob size says little about the file:
+                # at least 64 KiB, then steps of 1/8 of the size's power of two.
+                step = max(1 << 16, 1 << max(0, size.bit_length() - 4))
+                padded = -(-max(size, 1) // step) * step
+                zero = b"\0" * CHUNK
+                left = padded - size
+                while left > 0:
+                    proc.stdin.write(zero[: min(left, CHUNK)])
+                    left -= min(left, CHUNK)
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        if proc.wait() != 0:
+            os.unlink(tmp)
+            raise Fail("age failed to encrypt")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, dest_path)
+    return size, head
+
+
+def encrypt_bytes(data, dest_path):
+    tmp = dest_path + ".part"
+    with open(tmp, "wb") as out:
+        proc = subprocess.run([age_bin(), "-r", recipient()], input=data, stdout=out)
+    if proc.returncode != 0:
+        os.unlink(tmp)
+        raise Fail("age failed to encrypt")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, dest_path)
+
+
+def decrypt_bytes(path):
+    proc = subprocess.run([age_bin(), "-d", "-i", p_run("id"), path], capture_output=True)
+    if proc.returncode != 0:
+        raise Fail("age failed to decrypt %s" % os.path.basename(path))
+    return proc.stdout
+
+
+def decrypt_to(path, dest, size):
+    tmp = dest + ".part"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as out:
+        proc = subprocess.Popen([age_bin(), "-d", "-i", p_run("id"), path], stdout=subprocess.PIPE)
+        left = size
+        while True:
+            chunk = proc.stdout.read(CHUNK)
+            if not chunk:
+                break
+            if left > 0:
+                out.write(chunk[:left])
+                left -= min(left, len(chunk))
+        if proc.wait() != 0:
+            out.close()
+            os.unlink(tmp)
+            raise Fail("age failed to decrypt")
+    os.replace(tmp, dest)
+    return dest
+
+
+# ------------------------------------------------------------- metadata
+
+def sniff_mime(name, head):
+    signatures = [
+        (b"\x89PNG", "image/png"), (b"\xff\xd8\xff", "image/jpeg"), (b"GIF8", "image/gif"),
+        (b"%PDF", "application/pdf"), (b"PK\x03\x04", "application/zip"),
+    ]
+    for magic, mime in signatures:
+        if head.startswith(magic):
+            return mime
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    guessed, _ = mimetypes.guess_type(name)
+    if guessed:
+        return guessed
+    try:
+        head.decode("utf-8")
+        return "text/plain" if head else "application/octet-stream"
+    except UnicodeDecodeError:
+        return "application/octet-stream"
+
+
+def write_meta(item_id, meta):
+    encrypt_bytes(json.dumps(meta, ensure_ascii=False).encode(), p_store("i", item_id))
+
+
+def read_meta(item_id):
+    meta = json.loads(decrypt_bytes(p_store("i", item_id)).decode())
+    meta["id"] = item_id
+    return meta
+
+
+def put_stream(source, name, origin, kind, pad=True, parent=""):
+    require_configured()
+    for sub in ("d", "i"):
+        os.makedirs(p_store(sub), mode=0o700, exist_ok=True)
+    item_id = new_id()
+    name = safe_name(name)
+    size, head = encrypt_stream(source, p_store("d", item_id), pad=pad)
+    meta = {
+        "v": 1,
+        "name": name,
+        "origin": origin,
+        "kind": kind,
+        "added": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "size": size,
+        "mime": "inode/directory" if kind == "folder" else sniff_mime(name, head),
+        "parent": parent or "",
+    }
+    try:
+        write_meta(item_id, meta)
+    except Exception:
+        os.unlink(p_store("d", item_id))
+        raise
+    meta["id"] = item_id
+    return meta
+
+
+def all_ids():
+    folder = p_store("i")
+    if not os.path.isdir(folder):
+        return []
+    return [n for n in os.listdir(folder) if re.fullmatch(r"[a-z2-7]{20}", n) and os.path.isfile(p_store("d", n))]
+
+
+def check_folder(folder):
+    """The id of an existing folder in the drawer, or "" for the top level."""
+    if not folder:
+        return ""
+    meta = get_meta(valid_id(folder))
+    if meta.get("kind") != "folder":
+        raise Fail("not a folder: %s" % folder)
+    return folder
+
+
+def children(index, folder):
+    return [m for m in index.values() if (m.get("parent") or "") == folder]
+
+
+def descendants(index, folder):
+    """Every item inside a folder, deepest first."""
+    found = []
+    for child in children(index, folder):
+        if child.get("kind") == "folder":
+            found.extend(descendants(index, child["id"]))
+        found.append(child)
+    return found
+
+
+def make_folder(name, origin, parent):
+    import io
+    return put_stream(io.BytesIO(b""), name, origin, "folder", parent=parent)
+
+
+def load_index():
+    """Decrypted metadata, cached in tmpfs while the drawer is unlocked."""
+    require_unlocked()
+    cache_path = p_run("index.json")
+    try:
+        with open(cache_path) as fh:
+            cache = json.load(fh)
+    except (OSError, ValueError):
+        cache = {}
+    ids = all_ids()
+    fresh = {}
+    for item_id in ids:
+        meta = cache.get(item_id)
+        if meta is None:
+            try:
+                meta = read_meta(item_id)
+            except Exception:
+                continue
+        fresh[item_id] = meta
+    if fresh != cache:
+        fd = os.open(cache_path + ".part", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump(fresh, fh, ensure_ascii=False)
+        os.replace(cache_path + ".part", cache_path)
+    return fresh
+
+
+def get_meta(item_id):
+    index = load_index()
+    if item_id not in index:
+        raise Fail("no such item: %s" % item_id)
+    return index[item_id]
+
+
+def drop_from_index(item_id):
+    try:
+        with open(p_run("index.json")) as fh:
+            cache = json.load(fh)
+        cache.pop(item_id, None)
+        with open(p_run("index.json"), "w") as fh:
+            json.dump(cache, fh, ensure_ascii=False)
+    except (OSError, ValueError):
+        pass
+
+
+# ---------------------------------------------------------------- traces
+
+def file_uri(path):
+    return "file://" + urllib.parse.quote(os.path.abspath(path))
+
+
+def scrub_traces(paths=(), prefixes=()):
+    """Forget thumbnails and recent-file entries of the given files.
+
+    Best effort: what each app keeps on its own is out of reach.
+    """
+    home = os.path.expanduser("~")
+    uris = {file_uri(p) for p in paths}
+    uri_prefixes = [file_uri(p).rstrip("/") + "/" for p in prefixes]
+
+    thumbs = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(home, ".cache"), "thumbnails")
+    if os.path.isdir(thumbs):
+        hashes = {hashlib.md5(u.encode()).hexdigest() + ".png" for u in uris}
+        for root, _, files in os.walk(thumbs):
+            for name in files:
+                full = os.path.join(root, name)
+                if name in hashes:
+                    _unlink(full)
+                elif uri_prefixes and name.endswith(".png"):
+                    # Thumbnails of files under a prefix are named by the hash
+                    # of their URI, which we no longer know: read the URI the
+                    # PNG records in its Thumb::URI text chunk.
+                    try:
+                        with open(full, "rb") as fh:
+                            blob = fh.read(4096)
+                    except OSError:
+                        continue
+                    match = re.search(rb"Thumb::URI\x00([^\x00]+)", blob)
+                    if match and any(match.group(1).decode(errors="ignore").startswith(p) for p in uri_prefixes):
+                        _unlink(full)
+
+    recent = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local/share"), "recently-used.xbel")
+    if os.path.isfile(recent):
+        try:
+            tree = ET.parse(recent)
+        except ET.ParseError:
+            return
+        root = tree.getroot()
+        removed = False
+        for bookmark in list(root.findall("bookmark")):
+            href = bookmark.get("href", "")
+            if href in uris or any(href.startswith(p) for p in uri_prefixes):
+                root.remove(bookmark)
+                removed = True
+        if removed:
+            for prefix, uri in (("bookmark", "http://www.freedesktop.org/standards/desktop-bookmarks"),
+                                ("mime", "http://www.freedesktop.org/standards/shared-mime-info")):
+                ET.register_namespace(prefix, uri)
+            tmp = recent + ".oma-gami"
+            tree.write(tmp, encoding="UTF-8", xml_declaration=True)
+            os.replace(tmp, recent)
+
+
+def _unlink(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def wipe_file(path):
+    # On tmpfs an overwrite really replaces the pages; on disk it is only a
+    # courtesy, which is why nothing decrypted is ever written to disk.
+    try:
+        size = os.path.getsize(path)
+        with open(path, "r+b") as fh:
+            fh.write(b"\0" * size)
+            fh.flush()
+    except OSError:
+        pass
+    _unlink(path)
+
+
+# --------------------------------------------------------------- commands
+
+def out(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+
+def cmd_status(args):
+    grace = 0
+    try:
+        with open(p_run("grace")) as fh:
+            grace = int(fh.read().strip() or 0)
+    except (OSError, ValueError):
+        pass
+    out({
+        "configured": configured(),
+        "unlocked": configured() and unlocked(),
+        "ageInstalled": shutil.which("age") is not None,
+        "store": store_dir(),
+        "runtime": runtime_dir(),
+        "graceUntil": grace,
+        "count": len(all_ids()) if configured() else 0,
+    })
+
+
+def read_password(prompt):
+    if sys.stdin.isatty():
+        return getpass.getpass(prompt)
+    line = sys.stdin.readline()
+    return line[:-1] if line.endswith("\n") else line
+
+
+PLUGIN_ID = "aldo.oma-gami"
+HYPR_LINE = 'require("hypr.oma-gami")'
+HYPR_MARK = "-- oma-gami:generated"
+
+
+def home(*parts):
+    return os.path.join(os.path.expanduser("~"), *parts)
+
+
+def confirm(question, default=True):
+    reply = input(question + t("yes_no" if default else "no_yes")).strip().lower()
+    return default if not reply else reply[0] in "sy"
+
+
+def need_age():
+    """Install age when it is missing; setup is the only command that does."""
+    if shutil.which("age") and shutil.which("age-keygen"):
+        return
+    print(t("get_age"))
+    if shutil.which("omarchy-pkg-add"):
+        subprocess.call(["omarchy-pkg-add", "age"])
+    else:
+        subprocess.call(["sudo", "pacman", "-S", "--needed", "age"])
+    age_bin()
+    age_bin("age-keygen")
+
+
+def link_command():
+    """Put `oma-gami` on PATH, unless something else has the name."""
+    link = home(".local", "bin", "oma-gami")
+    target = os.path.realpath(__file__)
+    if os.path.lexists(link) and not os.path.islink(link):
+        return
+    os.makedirs(os.path.dirname(link), exist_ok=True)
+    if os.path.islink(link):
+        if os.path.realpath(link) == target:
+            return
+        if os.path.basename(os.readlink(link)) != "oma-gami":
+            return
+        os.unlink(link)
+    # Through the plugins folder when installed there, so the link says so.
+    installed = home(".config", "omarchy", "plugins", PLUGIN_ID, "bin", "oma-gami")
+    os.symlink(installed if os.path.isfile(installed) else target, link)
+
+
+def offer_bar():
+    """The corner belongs to the bar unless the bar is at the bottom."""
+    try:
+        with open(home(".config", "omarchy", "shell.json")) as fh:
+            position = str((json.load(fh).get("bar") or {}).get("position") or "top")
+    except (OSError, ValueError, AttributeError):
+        position = "top"
+    if position == "bottom" or not shutil.which("omarchy"):
+        return
+    print()
+    if not confirm(t("ask_bar", position)) or subprocess.call(["omarchy", "bar", "position", "bottom"]) != 0:
+        print(t("bar_later"))
+
+
+def offer_key():
+    """A screenshot key, only with a yes, and only if nothing has it."""
+    main_file = home(".config", "hypr", "hyprland.lua")
+    try:
+        with open(main_file) as fh:
+            config = fh.read()
+    except OSError:
+        return
+    if HYPR_LINE in config:
+        return
+    try:
+        binds = json.loads(subprocess.run(["hyprctl", "binds", "-j"], capture_output=True, text=True, timeout=5).stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return
+    if any(b.get("modmask") == 72 and str(b.get("key", "")).upper() == "PRINT" for b in binds):
+        return
+    print()
+    if not confirm(t("ask_key")):
+        return
+    with open(home(".config", "hypr", "oma-gami.lua"), "w") as fh:
+        fh.write(HYPR_MARK + "\n"
+                 "-- Screenshot of a region straight into the encrypted drawer.\n"
+                 'o.bind("SUPER + ALT + PRINT", "Screenshot to drawer", "%s capture")\n'
+                 % home(".local", "bin", "oma-gami"))
+    with open(main_file, "a") as fh:
+        fh.write(("" if config.endswith("\n") or not config else "\n") + HYPR_LINE + "\n")
+
+
+def cmd_setup(args):
+    """Everything the drawer needs, in one go; run again, it does what is missing."""
+    need_age()
+    if configured():
+        print(t("already", store_dir()))
+    else:
+        create_drawer()
+    link_command()
+    if sys.stdin.isatty():
+        offer_bar()
+        offer_key()
+    print()
+    print(t("done"))
+    return EXIT_OK
+
+
+def cmd_uninstall(args):
+    """Undo what setup did. What is in the drawer stays unless you say so."""
+    print(t("un_what"))
+    if not confirm(t("ask_un"), default=False):
+        return EXIT_OK
+    if unlocked():
+        cmd_lock(args)
+
+    link = home(".local", "bin", "oma-gami")
+    if os.path.islink(link) and os.path.basename(os.readlink(link)) == "oma-gami":
+        os.unlink(link)
+
+    main_file = home(".config", "hypr", "hyprland.lua")
+    extra = home(".config", "hypr", "oma-gami.lua")
+    if os.path.isfile(main_file):
+        with open(main_file) as fh:
+            lines = fh.readlines()
+        kept = [line for line in lines if line.strip() != HYPR_LINE]
+        if kept != lines:
+            # Written in place: the file may be a link into the user's dotfiles.
+            with open(main_file, "w") as fh:
+                fh.writelines(kept)
+    if os.path.isfile(extra):
+        with open(extra) as fh:
+            ours = fh.readline().strip() == HYPR_MARK
+        if ours:
+            os.unlink(extra)
+    settings = home(".local", "state", "oma-gami")
+    _unlink(os.path.join(settings, "settings.json"))
+    try:
+        os.rmdir(settings)
+    except OSError:
+        pass
+
+    store = store_dir()
+    if configured():
+        if confirm(t("ask_store", store, len(all_ids())), default=False):
+            for name in ("pub", "key", "key.part"):
+                _unlink(p_store(name))
+            for sub in ("d", "i"):
+                shutil.rmtree(p_store(sub), ignore_errors=True)
+            try:
+                os.rmdir(store)
+            except OSError:
+                # Only an empty folder goes; anything not ours stays.
+                subprocess.call(["sudo", "rmdir", store])
+            if not os.path.isdir(store):
+                print(t("store_gone", store))
+        else:
+            print(t("store_kept", store))
+    if os.path.lexists(home(".config", "omarchy", "plugins", PLUGIN_ID)) and shutil.which("omarchy"):
+        subprocess.call(["omarchy", "plugin", "remove", PLUGIN_ID, "--yes"])
+    return EXIT_OK
+
+
+def login_password_ok(password):
+    """Whether this is the user's login password, which is sudo's too: True,
+    False, or None when the system cannot tell. unix_chkpwd is the helper PAM
+    itself uses; it only answers about the user who runs it."""
+    import pwd
+    helper = shutil.which("unix_chkpwd")
+    if not helper:
+        return None
+    try:
+        code = subprocess.run([helper, pwd.getpwuid(os.getuid()).pw_name, "nullok"], timeout=15,
+                              input=password.encode() + b"\0", stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode
+    except (OSError, KeyError, subprocess.SubprocessError):
+        return None
+    return {0: True, 7: False}.get(code)  # 7 is PAM_AUTH_ERR
+
+
+def choose_password():
+    """The drawer's password: one of its own, or the one for sudo."""
+    while True:
+        choice = input(t("which_pw")).strip() or "1"
+        if choice in ("1", "2"):
+            break
+    same = choice == "2"
+    print()
+    print(t("warn"))
+    if same:
+        print(t("warn_same"))
+    print()
+    while True:
+        first = getpass.getpass(t("sudo_pw" if same else "pw1"))
+        if not first:
+            continue
+        known = login_password_ok(first) if same else None
+        if known is False:
+            print(t("sudo_wrong"))
+            continue
+        if not same and len(first) < MIN_PASSWORD:
+            print(t("pw_short"))
+            continue
+        # A typo here would lock the drawer for good, so ask twice unless the
+        # system has just confirmed it.
+        if not known and getpass.getpass(t("pw2")) != first:
+            print(t("pw_mismatch"))
+            continue
+        if len(first) < MIN_PASSWORD:
+            print(t("sudo_short"))
+        return first
+
+
+def create_drawer():
+    store = store_dir()
+    if not os.path.isdir(store) or not os.access(store, os.W_OK):
+        print(t("create_store", store))
+        user = "%d:%d" % (os.getuid(), os.getgid())
+        code = subprocess.call(["sudo", "install", "-d", "-m", "700", "-o", user.split(":")[0], "-g", user.split(":")[1], store])
+        if code != 0:
+            raise Fail("could not create %s" % store)
+    print()
+    first = choose_password()
+    ensure_runtime()
+    work = tempfile.mkdtemp(dir=runtime_dir())
+    try:
+        identity = os.path.join(work, "id")
+        if subprocess.call([age_bin("age-keygen"), "-o", identity], stderr=subprocess.DEVNULL) != 0:
+            raise Fail("age-keygen failed")
+        pub = subprocess.check_output([age_bin("age-keygen"), "-y", identity]).decode().strip()
+        set_password(identity, first)
+        with open(p_store("pub"), "w") as fh:
+            fh.write(pub + "\n")
+        for sub in ("d", "i"):
+            os.makedirs(p_store(sub), mode=0o700, exist_ok=True)
+    finally:
+        for root, _, files in os.walk(work):
+            for name in files:
+                wipe_file(os.path.join(root, name))
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def set_password(identity_path, password):
+    """Encrypt the identity with a password and put it in place of the key.
+
+    The new key is checked by opening it with the password before it takes
+    the old one's place in one rename, so a failure halfway leaves the old
+    password working.
+    """
+    tmp = p_store("key.part")
+    code, text = age_tty(["-p", "-o", tmp, identity_path], password)
+    if code != 0 or not os.path.isfile(tmp):
+        _unlink(tmp)
+        last = text.strip().splitlines()[-1] if text.strip() else "age failed"
+        raise Fail("age could not encrypt the key: %s" % last)
+    os.chmod(tmp, 0o600)
+    check = identity_path + ".check"
+    try:
+        code, _ = age_tty(["-d", "-o", check, tmp], password)
+        with open(identity_path, "rb") as a, open(check, "rb") as b:
+            same = code == 0 and a.read() == b.read()
+    except OSError:
+        same = False
+    finally:
+        if os.path.isfile(check):
+            wipe_file(check)
+    if not same:
+        _unlink(tmp)
+        raise Fail("the new key did not open with the new password; nothing changed")
+    with open(tmp, "rb") as fh:
+        os.fsync(fh.fileno())
+    os.replace(tmp, p_store("key"))
+
+
+def cmd_unlock(args):
+    require_configured()
+    password = read_password(t("pw_current"))
+    ensure_runtime()
+    tmp = p_run("id.part")
+    _unlink(tmp)
+    code, _ = age_tty(["-d", "-o", tmp, p_store("key")], password)
+    if code != 0 or not os.path.isfile(tmp):
+        _unlink(tmp)
+        if not args.quiet:
+            print(t("wrong"), file=sys.stderr)
+        return EXIT_WRONG
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, p_run("id"))
+    return EXIT_OK
+
+
+def cmd_lock(args):
+    # Whatever was saved in an opened copy goes back in before it is wiped.
+    if configured() and unlocked():
+        try:
+            sync_opened()
+        except Exception as error:
+            print("oma-gami: could not save changes back: %s" % error, file=sys.stderr)
+    folder = runtime_dir()
+    opened = p_run("open")
+    if os.path.isdir(folder):
+        for root, _, files in os.walk(folder):
+            for name in files:
+                wipe_file(os.path.join(root, name))
+        scrub_traces(prefixes=[opened, p_run("prev")])
+        shutil.rmtree(folder, ignore_errors=True)
+    return EXIT_OK
+
+
+def cmd_grace(args):
+    require_unlocked()
+    with open(p_run("grace"), "w") as fh:
+        fh.write(str(int(args.until)))
+    return EXIT_OK
+
+
+def cmd_passwd(args):
+    """Change the drawer password. Only the key is encrypted again: the
+    files are encrypted to the public key, which stays the same.
+
+    With --stdin it reads the current password and the new one, a line each,
+    and exits 1 if the current one is wrong and 5 if the new one is too short
+    or the same as the current one.
+    """
+    require_configured()
+    if args.stdin:
+        current = read_password("")
+        new = read_password("")
+        if len(new) < MIN_PASSWORD or new == current:
+            print(t("pw_short" if len(new) < MIN_PASSWORD else "pw_same"), file=sys.stderr)
+            return EXIT_WEAK
+    else:
+        current = getpass.getpass(t("pw_current"))
+        new = None
+    ensure_runtime()
+    work = tempfile.mkdtemp(dir=runtime_dir())
+    try:
+        identity = os.path.join(work, "id")
+        code, _ = age_tty(["-d", "-o", identity, p_store("key")], current)
+        if code != 0:
+            print(t("wrong"), file=sys.stderr)
+            return EXIT_WRONG
+        while new is None:
+            first = getpass.getpass(t("pw1"))
+            if len(first) < MIN_PASSWORD:
+                print(t("pw_short"))
+                continue
+            if first == current:
+                print(t("pw_same"))
+                continue
+            if getpass.getpass(t("pw2")) != first:
+                print(t("pw_mismatch"))
+                continue
+            new = first
+        set_password(identity, new)
+        # A new password ends the 10 minutes without one.
+        _unlink(p_run("grace"))
+    finally:
+        for root, _, files in os.walk(work):
+            for name in files:
+                wipe_file(os.path.join(root, name))
+        shutil.rmtree(work, ignore_errors=True)
+    print(t("changed"))
+    return EXIT_OK
+
+
+def put_tree(path, parent, pad, keep, results):
+    """A directory goes in as a folder holding its files and subfolders."""
+    folder = make_folder(os.path.basename(path.rstrip("/")) or "folder", path, parent)
+    results.append(folder)
+    for entry in sorted(os.listdir(path)):
+        full = os.path.join(path, entry)
+        if os.path.islink(full):
+            continue
+        if os.path.isdir(full):
+            put_tree(full, folder["id"], pad, keep, results)
+        elif os.path.isfile(full):
+            with open(full, "rb") as fh:
+                results.append(put_stream(fh, entry, full, "disk", pad=pad, parent=folder["id"]))
+    if not keep:
+        for root, dirs, files in os.walk(path, topdown=False):
+            for name in files:
+                full = os.path.join(root, name)
+                if not os.path.islink(full):
+                    os.unlink(full)
+                    scrub_traces(paths=[full])
+            for name in dirs:
+                try:
+                    os.rmdir(os.path.join(root, name))
+                except OSError:
+                    pass
+        try:
+            os.rmdir(path)
+        except OSError:
+            pass
+
+
+def cmd_put(args):
+    require_configured()
+    parent = ""
+    if getattr(args, "folder", None):
+        require_unlocked()
+        parent = check_folder(args.folder)
+    results = []
+    if args.paths == ["-"] or not args.paths:
+        name = args.name or "pasted-%s" % dt.datetime.now().strftime("%Y-%m-%d %H.%M.%S")
+        meta = put_stream(sys.stdin.buffer, name, args.origin or "stdin", args.kind or "stdin",
+                          pad=not args.no_pad, parent=parent)
+        results.append(meta)
+    else:
+        warnings = []
+        for path in args.paths:
+            if path.startswith("file://"):
+                path = urllib.parse.unquote(urllib.parse.urlparse(path).path)
+            path = os.path.abspath(path)
+            if os.path.isdir(path) and not os.path.islink(path):
+                put_tree(path, parent, not args.no_pad, args.keep, results)
+                warnings.append(t("snapshots", os.path.basename(path)))
+                continue
+            if not os.path.isfile(path):
+                raise Fail("not a regular file: %s" % path)
+            with open(path, "rb") as fh:
+                meta = put_stream(fh, args.name or os.path.basename(path), path, "disk",
+                                  pad=not args.no_pad, parent=parent)
+            if not args.keep:
+                os.unlink(path)
+                scrub_traces(paths=[path])
+            warnings.append(t("snapshots", os.path.basename(path)))
+            results.append(meta)
+        if not args.json:
+            for warning in warnings:
+                print(warning, file=sys.stderr)
+    if args.json:
+        out(results)
+    return EXIT_OK
+
+
+def cmd_put_url(args):
+    require_configured()
+    url = args.url
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise Fail("only http(s) URLs")
+    name = args.name or safe_name(urllib.parse.unquote(os.path.basename(parsed.path)) or parsed.netloc)
+    proc = subprocess.Popen(
+        ["curl", "-fsSL", "--proto", "=https,http", "--max-time", "300", "--max-filesize", str(4 << 30), "--", url],
+        stdout=subprocess.PIPE)
+    parent = ""
+    if args.folder:
+        require_unlocked()
+        parent = check_folder(args.folder)
+    meta = put_stream(proc.stdout, name, url, "web", parent=parent)
+    if proc.wait() != 0:
+        for sub in ("d", "i"):
+            _unlink(p_store(sub, meta["id"]))
+        raise Fail("download failed: %s" % url)
+    if args.json:
+        out([meta])
+    return EXIT_OK
+
+
+def cmd_paste(args):
+    require_configured()
+    parent = ""
+    if args.folder:
+        require_unlocked()
+        parent = check_folder(args.folder)
+    types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True).stdout.split()
+    stamp = dt.datetime.now().strftime("%Y-%m-%d %H.%M.%S")
+    image = next((m for m in ("image/png", "image/jpeg", "image/webp", "image/gif") if m in types), None)
+    uris = "text/uri-list" in types
+    if image:
+        ext = image.split("/")[1].replace("jpeg", "jpg")
+        proc = subprocess.Popen(["wl-paste", "--no-newline", "--type", image], stdout=subprocess.PIPE)
+        meta = put_stream(proc.stdout, "pasted-%s.%s" % (stamp, ext), "clipboard", "clipboard", parent=parent)
+        proc.wait()
+        results = [meta]
+    elif uris:
+        listing = subprocess.run(["wl-paste", "--no-newline", "--type", "text/uri-list"], capture_output=True, text=True).stdout
+        paths = [line.strip() for line in listing.splitlines() if line.strip() and not line.startswith("#")]
+        import argparse
+        return cmd_put(argparse.Namespace(paths=paths, name=None, keep=args.keep, json=args.json,
+                                          no_pad=False, origin=None, kind=None, folder=parent))
+    elif any(m.startswith("text/") or m in ("UTF8_STRING", "STRING", "TEXT") for m in types):
+        proc = subprocess.Popen(["wl-paste", "--no-newline", "--type", "text/plain"], stdout=subprocess.PIPE)
+        meta = put_stream(proc.stdout, "pasted-%s.txt" % stamp, "clipboard", "clipboard", parent=parent)
+        proc.wait()
+        results = [meta]
+    else:
+        raise Fail("nothing to paste")
+    if args.json:
+        out(results)
+    return EXIT_OK
+
+
+def cmd_capture(args):
+    require_configured()
+    geometry = None
+    if not args.full:
+        sel = subprocess.run(["slurp"], capture_output=True, text=True)
+        if sel.returncode != 0:
+            return EXIT_OK
+        geometry = sel.stdout.strip()
+    command = ["grim"] + (["-g", geometry] if geometry else []) + ["-"]
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE)
+    name = "capture-%s.png" % dt.datetime.now().strftime("%Y-%m-%d %H.%M.%S")
+    meta = put_stream(proc.stdout, name, "screenshot", "screenshot")
+    if proc.wait() != 0:
+        for sub in ("d", "i"):
+            _unlink(p_store(sub, meta["id"]))
+        raise Fail("grim failed")
+    if shutil.which("omarchy-notification-send"):
+        subprocess.call(["omarchy-notification-send", "-g", "\U000F0100", "oma-gami", name],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if args.json:
+        out([meta])
+    return EXIT_OK
+
+
+def cmd_list(args):
+    index = load_index()
+    items = sorted(index.values(), key=lambda m: m.get("added", ""), reverse=True)
+    if args.previews:
+        os.makedirs(p_run("prev"), mode=0o700, exist_ok=True)
+        budget = PREVIEW_TOTAL
+        for meta in items:
+            if not str(meta.get("mime", "")).startswith("image/") or meta.get("size", 0) > PREVIEW_LIMIT:
+                continue
+            if budget < meta.get("size", 0):
+                break
+            budget -= meta.get("size", 0)
+            dest = p_run("prev", meta["id"])
+            if not os.path.isfile(dest):
+                try:
+                    decrypt_to(p_store("d", meta["id"]), dest, meta["size"])
+                except Fail:
+                    continue
+            meta["preview"] = dest
+    if args.json:
+        out(items)
+    else:
+        for m in items:
+            print("%s  %s  %s" % (m["id"], m.get("added", ""), m["name"]))
+    return EXIT_OK
+
+
+def materialize(item_id):
+    """Decrypt an item into tmpfs under its own name and return the path."""
+    meta = get_meta(valid_id(item_id))
+    if meta.get("kind") == "folder":
+        raise Fail("a folder has no contents to open: %s" % item_id)
+    folder = p_run("open", item_id)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    dest = os.path.join(folder, safe_name(meta["name"]))
+    if not os.path.isfile(dest):
+        decrypt_to(p_store("d", item_id), dest, meta["size"])
+        write_stamp(item_id, dest)
+    return dest
+
+
+# An opened copy can be edited in place: `sync` puts what changed back into
+# the drawer. The stamp records the copy as it was decrypted (or last synced).
+
+def stamp_of(path):
+    st = os.stat(path)
+    return [st.st_mtime_ns, st.st_size]
+
+
+def write_stamp(item_id, path):
+    with open(p_run("open", item_id, ".stamp"), "w") as fh:
+        json.dump(stamp_of(path), fh)
+
+
+def read_stamp(item_id):
+    try:
+        with open(p_run("open", item_id, ".stamp")) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def update_index(item_id, meta):
+    try:
+        with open(p_run("index.json")) as fh:
+            cache = json.load(fh)
+    except (OSError, ValueError):
+        cache = {}
+    cache[item_id] = meta
+    fd = os.open(p_run("index.json.part"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(cache, fh, ensure_ascii=False)
+    os.replace(p_run("index.json.part"), p_run("index.json"))
+
+
+def sync_opened():
+    """Encrypt back every opened copy that changed since it was decrypted."""
+    folder = p_run("open")
+    if not unlocked() or not os.path.isdir(folder):
+        return []
+    index = load_index()
+    changed = []
+    for item_id in sorted(os.listdir(folder)):
+        meta = index.get(item_id)
+        if not meta or meta.get("kind") == "folder" or not re.fullmatch(r"[a-z2-7]{20}", item_id):
+            continue
+        path = os.path.join(folder, item_id, safe_name(meta["name"]))
+        if not os.path.isfile(path):
+            continue
+        stamp = stamp_of(path)
+        if stamp == read_stamp(item_id):
+            continue
+        with open(path, "rb") as fh:
+            size, head = encrypt_stream(fh, p_store("d", item_id))
+        stored = {k: v for k, v in meta.items() if k not in ("id", "preview")}
+        stored["size"] = size
+        stored["mime"] = sniff_mime(stored["name"], head)
+        stored["modified"] = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+        write_meta(item_id, stored)
+        stored["id"] = item_id
+        update_index(item_id, stored)
+        # The stamp is taken from what was read, so an edit made while this
+        # ran is picked up next time.
+        with open(p_run("open", item_id, ".stamp"), "w") as fh:
+            json.dump(stamp, fh)
+        prev = p_run("prev", item_id)
+        if os.path.isfile(prev):
+            wipe_file(prev)
+        changed.append(item_id)
+    return changed
+
+
+def cmd_sync(args):
+    require_unlocked()
+    changed = sync_opened()
+    if args.json:
+        out(changed)
+    else:
+        for item_id in changed:
+            print(item_id)
+    return EXIT_OK
+
+
+def cmd_path(args):
+    paths = [materialize(i) for i in args.ids]
+    if args.json:
+        out(paths)
+    else:
+        print("\n".join(paths))
+    return EXIT_OK
+
+
+def desktop_entry_for(mime):
+    """The .desktop file of the default app for a MIME type, if any."""
+    if not mime or mime == "application/octet-stream":
+        return None
+    try:
+        name = subprocess.run(["xdg-mime", "query", "default", mime], capture_output=True, text=True,
+                              timeout=5).stdout.strip().split(";")[0]
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not name:
+        return None
+    home = os.path.expanduser("~")
+    dirs = [os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local/share")]
+    dirs += (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
+    for base in dirs:
+        candidate = os.path.join(base, "applications", name)
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def launch(path, mime):
+    """Open a file with the app for the type the drawer recorded.
+
+    xdg-open goes by the contents, and an empty file (a note just made) is
+    inode/x-empty to it, which no app opens.
+    """
+    entry = desktop_entry_for(mime)
+    if entry and shutil.which("gio"):
+        command = ["gio", "launch", entry, path]
+    else:
+        command = ["xdg-open", path]
+    subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     stdin=subprocess.DEVNULL, start_new_session=True)
+
+
+def cmd_open(args):
+    meta = get_meta(valid_id(args.id))
+    path = materialize(args.id)
+    launch(path, meta.get("mime", ""))
+    print(path)
+    return EXIT_OK
+
+
+def cmd_place(args):
+    """Pin items to grid cells: ID=COL,ROW (from the corner), or ID= to unpin."""
+    require_unlocked()
+    index = load_index()
+    for spec in args.specs:
+        item_id, _, cell = spec.partition("=")
+        meta = index.get(valid_id(item_id))
+        if not meta:
+            raise Fail("no such item: %s" % item_id)
+        if cell and meta.get("pos") == [int(n) for n in cell.split(",") if n.isdigit()]:
+            continue
+        stored = {k: v for k, v in meta.items() if k not in ("id", "preview", "pos")}
+        if cell:
+            match = re.fullmatch(r"(\d{1,4}),(\d{1,5})", cell)
+            if not match:
+                raise Fail("bad cell: %r" % cell)
+            stored["pos"] = [int(match.group(1)), int(match.group(2))]
+        write_meta(item_id, stored)
+        stored["id"] = item_id
+        update_index(item_id, stored)
+        index[item_id] = stored
+    return EXIT_OK
+
+
+def cmd_apps(args):
+    """The default app (.desktop file) for each MIME type given."""
+    out({mime: desktop_entry_for(mime) for mime in args.mimes})
+    return EXIT_OK
+
+
+def cmd_mkdir(args):
+    require_unlocked()
+    meta = make_folder(args.name, "drawer", check_folder(args.folder))
+    if args.json:
+        out([meta])
+    else:
+        print(meta["id"])
+    return EXIT_OK
+
+
+def cmd_move(args):
+    require_unlocked()
+    target = check_folder(args.to if args.to not in (None, "", "root") else "")
+    index = load_index()
+    moved = []
+    for item_id in args.ids:
+        meta = index.get(valid_id(item_id))
+        if not meta:
+            raise Fail("no such item: %s" % item_id)
+        if meta.get("kind") == "folder":
+            # A folder cannot go into itself or into one of its own folders.
+            inside = {m["id"] for m in descendants(index, item_id)} | {item_id}
+            if target in inside:
+                raise Fail("cannot move a folder into itself")
+        stored = {k: v for k, v in meta.items() if k not in ("id", "preview", "pos")}
+        stored["parent"] = target
+        write_meta(item_id, stored)
+        stored["id"] = item_id
+        update_index(item_id, stored)
+        index[item_id] = stored
+        moved.append(item_id)
+    if args.json:
+        out(moved)
+    return EXIT_OK
+
+
+def unique_path(path):
+    if not os.path.exists(path):
+        return path
+    stem, ext = os.path.splitext(path)
+    n = 2
+    while os.path.exists("%s (%d)%s" % (stem, n, ext)):
+        n += 1
+    return "%s (%d)%s" % (stem, n, ext)
+
+
+def restore_one(index, item_id, dest):
+    """Take an item out to dest (a directory) or to where it came from."""
+    meta = index[item_id]
+    origin = meta.get("origin", "")
+    if dest:
+        target = os.path.join(dest, safe_name(meta["name"]))
+    elif meta.get("kind") in ("disk", "folder") and origin.startswith("/"):
+        target = origin
+    else:
+        target = os.path.join(os.path.expanduser("~/Downloads"), safe_name(meta["name"]))
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    target = unique_path(target)
+    if meta.get("kind") == "folder":
+        os.makedirs(target)
+        for child in children(index, item_id):
+            restore_one(index, child["id"], target)
+    else:
+        decrypt_to(p_store("d", item_id), target, meta["size"])
+    remove_item(item_id)
+    return target
+
+
+def cmd_restore(args):
+    restored = []
+    index = load_index()
+    for item_id in args.ids:
+        if valid_id(item_id) not in index:
+            raise Fail("no such item: %s" % item_id)
+        restored.append(restore_one(index, item_id, args.dest))
+    if args.json:
+        out(restored)
+    else:
+        print("\n".join(restored))
+    return EXIT_OK
+
+
+def remove_item(item_id):
+    for sub in ("d", "i"):
+        _unlink(p_store(sub, item_id))
+    for folder in (p_run("open", item_id),):
+        if os.path.isdir(folder):
+            for root, _, files in os.walk(folder):
+                for name in files:
+                    wipe_file(os.path.join(root, name))
+            shutil.rmtree(folder, ignore_errors=True)
+    prev = p_run("prev", item_id)
+    if os.path.isfile(prev):
+        wipe_file(prev)
+    drop_from_index(item_id)
+
+
+def cmd_delete(args):
+    require_unlocked()
+    index = load_index()
+    for item_id in args.ids:
+        item_id = valid_id(item_id)
+        if index.get(item_id, {}).get("kind") == "folder":
+            for child in descendants(index, item_id):
+                remove_item(child["id"])
+        remove_item(item_id)
+    return EXIT_OK
+
+
+def cmd_scrub(args):
+    scrub_traces(paths=args.paths, prefixes=[p_run("open"), p_run("prev")])
+    return EXIT_OK
+
+
+def main(argv):
+    import argparse
+    parser = argparse.ArgumentParser(prog="oma-gami", description="Encrypted drawer behind the top-right corner")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("setup", help="install what is missing, create the drawer and set its password").set_defaults(fn=cmd_setup)
+    sub.add_parser("uninstall", help="undo setup and remove the plugin").set_defaults(fn=cmd_uninstall)
+    sub.add_parser("status", help="print the state as JSON").set_defaults(fn=cmd_status)
+    p = sub.add_parser("unlock", help="unlock with the password read from stdin or the terminal")
+    p.add_argument("--quiet", action="store_true")
+    p.set_defaults(fn=cmd_unlock)
+    sub.add_parser("lock", help="lock and wipe everything decrypted").set_defaults(fn=cmd_lock)
+    p = sub.add_parser("grace", help="record the end of the grace period (epoch seconds)")
+    p.add_argument("until", type=int)
+    p.set_defaults(fn=cmd_grace)
+    p = sub.add_parser("passwd", help="change the drawer password")
+    p.add_argument("--stdin", action="store_true", help="read the current and the new password, a line each")
+    p.set_defaults(fn=cmd_passwd)
+
+    p = sub.add_parser("put", help="encrypt files (deleting the originals) or stdin (-)")
+    p.add_argument("paths", nargs="*")
+    p.add_argument("--name")
+    p.add_argument("--origin")
+    p.add_argument("--kind")
+    p.add_argument("--keep", action="store_true", help="keep the original file")
+    p.add_argument("--no-pad", action="store_true")
+    p.add_argument("--folder", help="id of the drawer folder to put it in")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_put)
+    p = sub.add_parser("put-url", help="download a URL straight into the drawer")
+    p.add_argument("url")
+    p.add_argument("--name")
+    p.add_argument("--folder")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_put_url)
+    p = sub.add_parser("paste", help="encrypt what is on the clipboard")
+    p.add_argument("--keep", action="store_true")
+    p.add_argument("--folder")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_paste)
+    p = sub.add_parser("capture", help="take a screenshot straight into the drawer")
+    p.add_argument("--full", action="store_true", help="whole screen instead of a region")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_capture)
+
+    p = sub.add_parser("list", help="list the contents (unlocked)")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--previews", action="store_true")
+    p.set_defaults(fn=cmd_list)
+    p = sub.add_parser("path", help="decrypt into memory and print the paths (unlocked)")
+    p.add_argument("ids", nargs="+")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_path)
+    p = sub.add_parser("open", help="open an item without taking it out (unlocked)")
+    p.add_argument("id")
+    p.set_defaults(fn=cmd_open)
+    p = sub.add_parser("restore", help="take items out to their original path (unlocked)")
+    p.add_argument("ids", nargs="+")
+    p.add_argument("--dest")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_restore)
+    p = sub.add_parser("place", help="pin items to grid cells: ID=COL,ROW, or ID= to unpin (unlocked)")
+    p.add_argument("specs", nargs="+")
+    p.set_defaults(fn=cmd_place)
+    p = sub.add_parser("apps", help="print the default app for MIME types, as JSON")
+    p.add_argument("mimes", nargs="*")
+    p.set_defaults(fn=cmd_apps)
+    p = sub.add_parser("mkdir", help="make a folder in the drawer (unlocked)")
+    p.add_argument("name")
+    p.add_argument("--folder", help="id of the folder to make it in")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_mkdir)
+    p = sub.add_parser("move", help="move items into a folder, or to the top with --to root (unlocked)")
+    p.add_argument("ids", nargs="+")
+    p.add_argument("--to", required=True)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_move)
+    p = sub.add_parser("sync", help="put edits made to opened copies back into the drawer (unlocked)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_sync)
+    p = sub.add_parser("delete", help="delete items for good (unlocked)")
+    p.add_argument("ids", nargs="+")
+    p.set_defaults(fn=cmd_delete)
+    p = sub.add_parser("scrub", help="forget thumbnails and recent-file entries")
+    p.add_argument("paths", nargs="*")
+    p.set_defaults(fn=cmd_scrub)
+
+    args = parser.parse_args(argv)
+    old = os.umask(0o077)
+    try:
+        return args.fn(args) or EXIT_OK
+    except Fail as error:
+        print("oma-gami: %s" % error, file=sys.stderr)
+        return error.code
+    except (KeyboardInterrupt, EOFError):
+        return 130
+    finally:
+        os.umask(old)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

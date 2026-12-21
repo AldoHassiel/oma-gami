@@ -1,0 +1,12 @@
+#!/usr/bin/python3
+import secrets, sys
+args = sys.argv[1:]
+if args and args[0] == "-y":
+    for line in open(args[1]):
+        if line.startswith("# public key: "):
+            print(line.split(": ", 1)[1].strip())
+    sys.exit(0)
+out = args[args.index("-o") + 1]
+key = secrets.token_hex(16)
+open(out, "w").write("# created: test\n# public key: age1fake%s\nAGE-SECRET-KEY-FAKE%s\n" % (key, key.upper()))
+print("Public key: age1fake%s" % key, file=sys.stderr)

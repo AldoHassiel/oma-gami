@@ -1,0 +1,63 @@
+#!/usr/bin/python3
+"""Stand-in for age in tests: same command line, trivially reversible format.
+
+Recipient/identity "encryption" is a header plus base64; passphrase mode asks
+on /dev/tty like the real age and stores a hash of the passphrase.
+"""
+import base64, hashlib, os, sys
+
+def tty_ask(prompt):
+    with open("/dev/tty", "r+b", buffering=0) as tty:
+        tty.write(prompt.encode())
+        line = b""
+        while not line.endswith(b"\n"):
+            ch = tty.read(1)
+            if not ch:
+                break
+            line += ch
+        return line.rstrip(b"\r\n").decode()
+
+args = sys.argv[1:]
+mode = "enc"; recipient = None; identity = None; out = None; passphrase = False; inp = None
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "-d": mode = "dec"
+    elif a == "-p": passphrase = True
+    elif a == "-r": recipient = args[i + 1]; i += 1
+    elif a == "-i": identity = args[i + 1]; i += 1
+    elif a == "-o": out = args[i + 1]; i += 1
+    else: inp = a
+    i += 1
+data = open(inp, "rb").read() if inp else sys.stdin.buffer.read()
+
+def emit(blob):
+    if out:
+        open(out, "wb").write(blob)
+    else:
+        sys.stdout.buffer.write(blob)
+
+if mode == "enc":
+    if passphrase:
+        p1 = tty_ask("Enter passphrase (leave empty to autogenerate a secure one): ")
+        p2 = tty_ask("Confirm passphrase: ")
+        if p1 != p2:
+            print("age: error: passphrases didn't match", file=sys.stderr); sys.exit(1)
+        emit(b"FAKEAGE-P " + hashlib.sha256(p1.encode()).hexdigest().encode() + b"\n" + base64.b64encode(data))
+    else:
+        emit(b"FAKEAGE-R " + recipient.encode() + b"\n" + base64.b64encode(data))
+else:
+    head, _, body = data.partition(b"\n")
+    if head.startswith(b"FAKEAGE-P "):
+        p = tty_ask("Enter passphrase: ")
+        if hashlib.sha256(p.encode()).hexdigest().encode() != head.split(b" ", 1)[1]:
+            print("age: error: incorrect passphrase", file=sys.stderr); sys.exit(1)
+        emit(base64.b64decode(body))
+    elif head.startswith(b"FAKEAGE-R "):
+        rec = head.split(b" ", 1)[1].decode()
+        ident = open(identity).read()
+        if ("public key: " + rec) not in ident:
+            print("age: error: no identity matched any of the recipients", file=sys.stderr); sys.exit(1)
+        emit(base64.b64decode(body))
+    else:
+        print("age: error: not an age file", file=sys.stderr); sys.exit(1)
