@@ -71,7 +71,7 @@ Lo demás que usa (Python, `grim`, `slurp`, `wl-clipboard`) viene con Omarchy.
 | Clic derecho en un archivo | Abrir, restaurar a donde estaba, eliminar |
 | Clic derecho en la parte vacía | Nueva carpeta, documento o nota, pegar, cambiar la contraseña y elegir si el pliegue muestra tus ventanas o solo el fondo |
 
-Bloquear la pantalla o cerrar la sesión siempre bloquea el cajón. Guarda antes lo que tengas abierto: lo que una aplicación guarde después de bloquear se pierde, porque la copia en memoria ya no existe.
+Bloquear la pantalla o cerrar la sesión siempre bloquea el cajón. Guarda antes lo que tengas abierto: lo que una aplicación guarde después de bloquear se pierde, porque la copia en memoria ya no existe. Los archivos nuevos que guardes junto a uno abierto entran en el cajón al bloquear.
 
 ### Desde la terminal
 
@@ -91,11 +91,12 @@ oma-gami passwd                   # cambiar la contraseña
 ## Qué protege y qué no
 
 - Los archivos se cifran con una clave pública; la privada está cifrada con tu contraseña (scrypt). El almacén solo tiene nombres aleatorios y los tamaños van rellenados. Quien tenga acceso al disco sabrá que hay algo cifrado, no qué es.
-- Con el cajón desbloqueado, la clave y los archivos que abres están en `$XDG_RUNTIME_DIR`, en memoria. Al bloquear se borran. Hasta entonces, los programas que corren con tu usuario pueden leerlos.
+- Con el cajón desbloqueado, la clave y los archivos que abres están en `$XDG_RUNTIME_DIR`, en memoria. Al bloquear se borran. Hasta entonces, los programas que corren con tu usuario pueden leerlos, y si falta memoria o el equipo hiberna, el sistema puede escribirlos en la swap; el cifrado de disco completo lo cubre.
 - **Instantáneas.** Un archivo que ya estaba en tu disco puede seguir en instantáneas anteriores de btrfs después de meterlo en el cajón. Pegar, arrastrar desde el navegador y la captura directa no tocan el disco: úsalos para lo más delicado. Las instantáneas que incluyan `/var/lib` también pueden conservar la clave antigua cuando cambias la contraseña, y la contraseña vieja la sigue abriendo.
 - Los SSD y btrfs no garantizan un borrado seguro, así que no se promete.
 - Se quitan las miniaturas y las entradas de archivos recientes de lo que metes. Lo que cada aplicación guarde por su cuenta queda fuera de alcance.
-- No ha pasado una auditoría. Ten una copia de seguridad de lo que no puedas perder.
+- Si el disco está lleno al bloquear, los cambios que no se puedan guardar se quedan cifrados en memoria y entran al volver a desbloquear. Si reinicias antes, se pierden.
+- No ha pasado una auditoría independiente. Ten una copia de seguridad de lo que no puedas perder.
 
 ## Desinstalación
 

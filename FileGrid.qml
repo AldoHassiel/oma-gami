@@ -34,6 +34,16 @@ Item {
     return "\u{F0214}"
   }
 
+  // Locking in the middle of something leaves nothing of it for next time.
+  readonly property bool open: !!service && service.unlocked
+  onOpenChanged: {
+    if (open) return
+    menu.visible = false
+    namer.visible = false
+    selectedId = ""
+    if (dragId !== "") endDrag(false)
+  }
+
   onFullChanged: if (!full) view.contentY = 0
 
   // Where to put a box of w × h by the point (x, y) so it stays whole in the
@@ -315,15 +325,20 @@ Item {
           enabled: (tile.isFolder || tile.isUp) && grid.dragId === ""
           onDropped: function(drop) {
             if (drop.hasUrls) grid.service.putUrls(drop.urls, tile.folderTarget)
-            drop.acceptProposedAction()
+            // As a copy: the backend deletes the original, once it is stored, and
+            // the app it came from must not do it before.
+            drop.accept(Qt.CopyAction)
           }
         }
 
         Drag.active: tile.dragged && grid.dragOutward
         Drag.dragType: Drag.Automatic
         Drag.supportedActions: Qt.CopyAction
-        Drag.mimeData: ({ "text/uri-list": "file://" + encodeURI(tile.filePath) + "\r\n" })
-        Drag.onDragFinished: grid.endDrag(false)
+        Drag.mimeData: ({ "text/uri-list": (tile.filePath !== "" && grid.service ? grid.service.fileUrl(tile.filePath) : "") + "\r\n" })
+        Drag.onDragFinished: {
+          grid.service.forgetPath(tile.itemId)
+          grid.endDrag(false)
+        }
       }
     }
   }
@@ -371,6 +386,8 @@ Item {
     id: menu
     property string mode: "item"
     property string targetId: ""
+    // Deleting cannot be undone, so it takes a second click.
+    property bool sure: false
     property real atX: 0
     property real atY: 0
     readonly property var entries: mode === "item" ? [
@@ -387,7 +404,7 @@ Item {
         { key: "menu.passwd", action: "passwd", glyph: "\u{F0773}" }
       ]
     visible: false
-    width: Style.space(mode === "item" ? 160 : 230)
+    width: Style.space(mode === "item" ? 210 : 230)
     height: menuColumn.implicitHeight + Style.space(8)
     radius: Style.cornerRadius
     color: Commons.Color.polkit.background
@@ -397,6 +414,7 @@ Item {
     function openAt(newMode, id, x, y) {
       mode = newMode
       targetId = id
+      sure = false
       atX = x
       atY = y
       visible = true
@@ -448,7 +466,8 @@ Item {
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             textFormat: Text.PlainText
-            text: grid.service && modelData.key ? grid.service.strings.t(modelData.key) : ""
+            text: !grid.service || !modelData.key ? ""
+              : grid.service.strings.t(modelData.action === "delete" && menu.sure ? "menu.deleteSure" : modelData.key)
             color: modelData.action === "delete" ? Commons.Color.polkit.textError : Commons.Color.polkit.text
             font.family: Style.font.family
             font.pixelSize: Style.font.body
@@ -457,6 +476,7 @@ Item {
           TapHandler {
             enabled: !modelData.separator
             onTapped: {
+              if (modelData.action === "delete" && !menu.sure) { menu.sure = true; return }
               var id = menu.targetId
               menu.visible = false
               var a = modelData.action

@@ -101,12 +101,31 @@ Item {
   signal captureRequested(string screen)
 
   onAllowedChanged: {
-    if (!allowed && phase !== "closed") {
-      settle.stop()
-      phase = "closed"
-      screenName = ""
-      lockNow()
+    if (!allowed && phase !== "closed") slam()
+  }
+
+  // Shuts and locks at once, with no animation.
+  function slam() {
+    settle.stop()
+    failTimer.stop()
+    phase = "closed"
+    screenName = ""
+    lockNow()
+  }
+
+  // The screen the page is on went away or changed size: with nothing left to
+  // drag back, the drawer would stay open and unlocked out of sight.
+  Connections {
+    target: Quickshell
+    function onScreensChanged() { root.checkScreen() }
+  }
+  function checkScreen() {
+    if (phase === "closed") return
+    for (var i = 0; i < Quickshell.screens.length; i++) {
+      var s = Quickshell.screens[i]
+      if (String(s.name) === screenName && s.width === screenW && s.height === screenH) return
     }
+    slam()
   }
 
   // ---------------------------------------------------------------- state
@@ -210,16 +229,23 @@ Item {
       command: ["readlink", "-f", link],
       callback: function(code, out) {
         var path = String(out).trim()
-        if (code === 0 && path !== "") root.wallpaperUrl = "file://" + encodeURI(path)
+        if (code === 0 && path !== "") root.wallpaperUrl = root.fileUrl(path)
       }
     })
     if (proc) proc.running = true
   }
 
+  // Goes up with every change made on screen ahead of the backend and with
+  // every lock, so a listing asked for before that is not taken for current.
+  property int epoch: 0
+
   function loadItems() {
     if (!unlocked) { items = []; return }
     listing = true
+    var asked = ++epoch
     run(["list", "--json", "--previews"], function(code, out) {
+      if (!root.unlocked) { root.listing = false; return }
+      if (asked !== root.epoch) return
       root.listing = false
       if (code === 3) { root.unlocked = false; root.items = []; return }
       if (code !== 0) return
@@ -256,6 +282,21 @@ Item {
     paths = next
   }
 
+  // After a drag out: some file managers move the copy rather than copy it,
+  // and take a moment to. The next use decrypts it again if it is gone.
+  function forgetPath(id) { forgetTimer.ids.push(id); forgetTimer.restart() }
+  Timer {
+    id: forgetTimer
+    property var ids: []
+    interval: 1500
+    onTriggered: {
+      var next = ({})
+      for (var k in root.paths) if (ids.indexOf(k) === -1) next[k] = root.paths[k]
+      ids = []
+      root.paths = next
+    }
+  }
+
   function warmRecent() {
     var ids = []
     var total = 0
@@ -275,13 +316,19 @@ Item {
 
   function lockNow() {
     unlocked = false
+    epoch++
+    listing = false
+    unlockTurn++
+    passwordChecking = false
     passwdOpen = false
     items = []
     currentFolder = ""
     paths = ({})
     graceUntil = 0
     graceTimer.stop()
-    run(["lock"])
+    run(["lock"], function(code) {
+      if (code !== 0) root.notify(root.strings.t(code === 6 ? "notify.editsKept" : "notify.editsLost"), "\u{F0026}")
+    })
   }
 
   // ------------------------------------------------------------- gestures
@@ -300,6 +347,9 @@ Item {
       py = 0
       graceGesture = false
       passwordError = false
+      // Before anything is drawn: the timer does not run while the computer
+      // sleeps, so the 10 minutes may be long over.
+      if (unlocked && graceUntil <= now()) lockNow()
       refreshStatus(function() {
         if (root.unlocked && root.graceUntil <= root.now()) root.lockNow()
         if (root.unlocked) root.loadItems()
@@ -343,6 +393,7 @@ Item {
 
   function closeDrawer(withGrace) {
     passwordChecking = false
+    unlockTurn++
     settleTo(screenW, 0, "closed", function() {
       if (withGrace && root.unlocked) {
         root.graceUntil = root.now() + root.graceMinutes * 60 * 1000
@@ -404,14 +455,24 @@ Item {
   }
 
   // ------------------------------------------------------------- password
+  // Which attempt is current: closing or locking ends it.
+  property int unlockTurn: 0
+
   function submitPassword(password) {
     if (passwordChecking || password === "") return
     passwordChecking = true
     passwordError = false
+    var turn = ++unlockTurn
     run(["unlock", "--quiet"], function(code) {
+      if (turn !== root.unlockTurn) {
+        // Called off while it was being checked: it may have unlocked after
+        // the lock that followed.
+        if (code === 0 && !root.unlocked) root.run(["lock"])
+        return
+      }
       root.passwordChecking = false
-      if (root.phase !== "prompt" && root.phase !== "pull") return
       if (code === 0) {
+        settle.stop()
         root.unlocked = true
         root.phase = "rest"
         root.loadItems()
@@ -490,26 +551,35 @@ Item {
     id: graceTimer
     repeat: false
     // With the page open nothing happens: it locks when the page goes back.
-    onTriggered: if (root.phase === "closed" && root.unlocked) root.lockNow()
+    // Lifted for a dragged file it is not open.
+    onTriggered: {
+      var shut = root.phase === "closed" || root.phase === "lift"
+        || (root.phase === "anim" && (settle.nextPhase === "closed" || settle.nextPhase === "lift"))
+      if (root.unlocked && shut && root.graceUntil <= root.now()) root.lockNow()
+    }
   }
 
   Connections {
     target: root.shell
     ignoreUnknownSignals: true
     function onSessionLockedChanged() {
-      if (!root.shell || !root.shell.sessionLocked) return
-      settle.stop()
-      root.phase = "closed"
-      root.screenName = ""
-      root.passwordChecking = false
-      root.lockNow()
+      if (root.shell && root.shell.sessionLocked) root.slam()
     }
   }
 
   // --------------------------------------------------------- putting in
   // Our own items dragged back onto the page are already inside.
+  function decodeUrl(url) {
+    // A name that is not UTF-8 does not decode, and is not one of ours.
+    try { return decodeURIComponent(String(url)) } catch (e) { return String(url) }
+  }
+  // Unlike encodeURI, this keeps a # or a ? in a file name part of the name.
+  function fileUrl(path) {
+    return "file://" + String(path).split("/").map(encodeURIComponent).join("/")
+  }
+
   function isOwnFile(url) {
-    return runtimePath !== "" && decodeURIComponent(String(url)).indexOf("file://" + runtimePath + "/") === 0
+    return runtimePath !== "" && decodeUrl(url).indexOf("file://" + runtimePath + "/") === 0
   }
 
   // folder: the drawer folder to put them in ("" is the top level). Our own
@@ -517,7 +587,7 @@ Item {
   function putUrls(urls, folder) {
     var into = folder || ""
     var own = []
-    if (!configured) { refreshStatus(function() { if (!root.configured) root.notify(root.strings.t("notify.unset")) }); }
+    if (!configured) refreshStatus()
     var files = []
     var web = []
     for (var i = 0; i < urls.length; i++) {
@@ -537,9 +607,11 @@ Item {
         root.busy = false
         if (code === 0) {
           root.notify(root.strings.tn("notify.stored", files.length).arg(Commons.I18n.formatNumber(files.length))
-                      + "\n" + root.strings.t("notify.snapshots"), "\u{F033E}")
+                      + "\n" + root.strings.t(root.anyKept(out) ? "notify.kept" : "notify.snapshots"), "\u{F033E}")
         } else {
-          root.notify(root.strings.t(code === 4 ? "notify.unset" : "notify.failed"), "\u{F0026}")
+          var some = false
+          try { some = JSON.parse(out).length > 0 } catch (e) { }
+          root.notify(root.strings.t(code === 4 ? "notify.unset" : some ? "notify.partly" : "notify.notStored"), "\u{F0026}")
         }
         root.loadItems()
       })
@@ -551,6 +623,12 @@ Item {
         root.loadItems()
       })
     }
+  }
+
+  // Whether some original is still in place: it changed while it was going in,
+  // or could not be deleted.
+  function anyKept(out) {
+    try { return JSON.parse(out).some(function(it) { return it.kept === true }) } catch (e) { return false }
   }
 
   function paste() {
@@ -611,12 +689,15 @@ Item {
     if (it && it.kind === "folder") { enterFolder(id); return }
     var entry = it ? apps[String(it.mime || "")] : ""
     if (paths[id] && entry) {
-      Quickshell.execDetached(["gio", "launch", entry, paths[id]])
+      // The copy may be gone: an app it was dragged to can have moved it.
+      Quickshell.execDetached(["sh", "-c", '[ -e "$2" ] && exec gio launch "$1" "$2"; exec "$3" open "$4"',
+                               "sh", entry, paths[id], root.cli, id])
       return
     }
     run(["open", id], function(code, out) {
       var path = String(out).trim()
-      if (code === 0 && path !== "") root.rememberPaths([id], [path])
+      if (code !== 0) root.notify(root.strings.t("notify.notOpened"), "\u{F0026}")
+      else if (path !== "" && root.unlocked) root.rememberPaths([id], [path])
     })
   }
 
@@ -631,7 +712,7 @@ Item {
   function makeFolder(name) {
     var clean = String(name || "").replace(/[\/\u0000]/g, "").trim()
     if (clean === "" || !unlocked) return
-    run(["mkdir", clean, "--json"].concat(folderArgs()), function(code) {
+    run(["mkdir", "--json"].concat(folderArgs()).concat(["--", clean]), function(code) {
       if (code !== 0) root.notify(root.strings.t("notify.failed"), "\u{F0026}")
       root.loadItems()
     })
@@ -640,6 +721,8 @@ Item {
   // A copy of items with some changed in place, so the grid answers at once
   // while the backend saves the change.
   function patchItems(change) {
+    epoch++
+    listing = false
     var next = []
     for (var i = 0; i < items.length; i++) {
       var copy = ({})
@@ -676,7 +759,8 @@ Item {
     }
     patchItems(function(it) { if (at[it.id]) it.pos = at[it.id] })
     run(["place"].concat(specs), function(code) {
-      if (code !== 0) { root.notify(root.strings.t("notify.failed"), "\u{F0026}"); root.loadItems() }
+      if (code !== 0) root.notify(root.strings.t("notify.failed"), "\u{F0026}")
+      root.loadItems()
     })
   }
 
@@ -684,7 +768,7 @@ Item {
   // (<runtime>/open/<id>/<name>), or "".
   function idOfOwnFile(url) {
     if (!isOwnFile(url)) return ""
-    var rest = decodeURIComponent(String(url)).substring(("file://" + runtimePath + "/").length)
+    var rest = decodeUrl(url).substring(("file://" + runtimePath + "/").length)
     var parts = rest.split("/")
     return parts.length >= 3 && parts[0] === "open" ? parts[1] : ""
   }
@@ -693,14 +777,14 @@ Item {
   function createFile(name) {
     var clean = String(name || "").replace(/[\/\u0000]/g, "").trim()
     if (clean === "" || !unlocked) return
-    run(["put", "-", "--name", clean, "--kind", "created", "--origin", "drawer", "--json"].concat(folderArgs()), function(code, out) {
+    run(["put", "-", "--name=" + clean, "--kind", "created", "--origin", "drawer", "--json"].concat(folderArgs()), function(code, out) {
       if (code !== 0) { root.notify(root.strings.t("notify.failed"), "\u{F0026}"); return }
       var id = ""
       try { id = String(JSON.parse(out)[0].id) } catch (e) { }
       root.loadItems()
       if (id !== "") root.run(["open", id], function(c, o) {
         var path = String(o).trim()
-        if (c === 0 && path !== "") root.rememberPaths([id], [path])
+        if (c === 0 && path !== "" && root.unlocked) root.rememberPaths([id], [path])
       })
     }, "")
   }
@@ -743,13 +827,18 @@ Item {
     run(["restore", "--json", id], function(code, out) {
       if (code === 0) {
         try { root.notify(root.strings.t("notify.restored").arg(JSON.parse(out)[0]), "\u{F0450}") } catch (e) { }
+      } else {
+        root.notify(root.strings.t("notify.notRestored"), "\u{F0026}")
       }
       root.loadItems()
     })
   }
 
   function deleteItem(id) {
-    run(["delete", id], function() { root.loadItems() })
+    run(["delete", id], function(code) {
+      if (code !== 0) root.notify(root.strings.t("notify.notDeleted"), "\u{F0026}")
+      root.loadItems()
+    })
   }
 
   // ------------------------------------------------------------------ IPC
@@ -764,13 +853,7 @@ Item {
                               wallpaper: root.wallpaperUrl })
     }
     function close(): string { root.closeDrawer(false); return "ok" }
-    function lock(): string {
-      settle.stop()
-      root.phase = "closed"
-      root.screenName = ""
-      root.lockNow()
-      return "ok"
-    }
+    function lock(): string { root.slam(); return "ok" }
     function enter(id: string): string { if (id === "") root.currentFolder = ""; else root.enterFolder(id); return root.currentFolder }
     function passwd(): string { root.openPasswd(); return root.passwdOpen ? "open" : "unavailable" }
     function version(): string { return root.manifest && root.manifest.version ? String(root.manifest.version) : "dev" }
@@ -780,6 +863,9 @@ Item {
     function previewPhase(x: real, y: real, phase: string): string {
       var s = Quickshell.screens[0]
       if (!s) return "no screen"
+      if (root.shell && root.shell.sessionLocked) return "locked"
+      if (["rest", "prompt", "pull", "lift"].indexOf(phase) === -1) return "no such phase"
+      if (root.unlocked && root.phase === "closed" && root.graceUntil <= root.now()) root.lockNow()
       settle.stop()
       if (root.phase === "closed") root.captureRequested(String(s.name))
       root.screenName = String(s.name)

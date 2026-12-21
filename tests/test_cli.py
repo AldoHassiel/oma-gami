@@ -5,6 +5,7 @@
 
 Set OMA_GAMI_REAL_AGE=1 to run them against the real age on PATH instead.
 """
+import contextlib
 import io
 import json
 import os
@@ -49,6 +50,386 @@ class CliTest(unittest.TestCase):
         if check and proc.returncode != 0:
             self.fail("oma-gami %s failed (%d): %s" % (" ".join(args), proc.returncode, proc.stderr))
         return proc
+
+    @contextlib.contextmanager
+    def backend(self):
+        """The backend loaded in this process, to change files at the exact
+        moment a race would."""
+        old = dict(os.environ)
+        os.environ.update(self.env)
+        try:
+            loader = SourceFileLoader("omagami_race", CLI)
+            mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("omagami_race", loader))
+            loader.exec_module(mod)
+            yield mod
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+
+    def put_racing(self, mod, path, code=0):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(mod.main(["put", path]), code, err.getvalue())
+        return err.getvalue()
+
+    def write(self, path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write(text)
+        return path
+
+    def read(self, path):
+        with open(path) as fh:
+            return fh.read()
+
+    def blobs(self):
+        return sorted(os.listdir(os.path.join(self.env["OMA_GAMI_STORE"], "d")) +
+                      os.listdir(os.path.join(self.env["OMA_GAMI_STORE"], "i")))
+
+    # --------------------------------------------- nothing is deleted unstored
+
+    def test_file_created_during_directory_import_survives(self):
+        tree = os.path.join(self.tmp, "home", "tree")
+        self.write(os.path.join(tree, "sub", "a.txt"), "a")
+        with self.backend() as mod:
+            commit = mod.commit_store
+            mod.commit_store = lambda: (commit(), self.write(os.path.join(tree, "sub", "late.txt"), "late"))
+            err = self.put_racing(mod, tree)
+        self.assertEqual(self.read(os.path.join(tree, "sub", "late.txt")), "late")
+        self.assertFalse(os.path.exists(os.path.join(tree, "sub", "a.txt")), "what was stored is gone")
+        self.assertIn("still in place", err)
+
+    def test_replaced_or_edited_original_survives(self):
+        def replace(path):
+            os.replace(self.write(path + ".new", "newer"), path)
+        def edit(path):
+            self.write(path, "newer")
+        for change in (replace, edit):
+            path = self.write(os.path.join(self.tmp, "home", change.__name__ + ".txt"), "older")
+            with self.backend() as mod:
+                commit = mod.commit_store
+                mod.commit_store = lambda: (commit(), change(path))
+                self.assertIn("still in place", self.put_racing(mod, path))
+            self.assertEqual(self.read(path), "newer")
+
+    def test_file_swapped_right_before_the_delete_survives(self):
+        path = self.write(os.path.join(self.tmp, "home", "swap.txt"), "older")
+        with self.backend() as mod:
+            rename = os.rename
+            def racing(src, dst):
+                if src == path:
+                    os.replace(self.write(path + ".new", "newer"), path)
+                rename(src, dst)
+            mod.os.rename = racing
+            try:
+                self.assertIn("still in place", self.put_racing(mod, path))
+            finally:
+                mod.os.rename = rename
+        self.assertEqual(self.read(path), "newer")
+        self.assertEqual([n for n in os.listdir(os.path.dirname(path)) if n.startswith(".oma-gami")], [])
+
+    def test_failed_commit_keeps_originals_and_stores_nothing(self):
+        tree = os.path.join(self.tmp, "home", "tree")
+        self.write(os.path.join(tree, "a.txt"), "a")
+        def fail(*args):
+            raise OSError("disk full")
+        for name in ("commit_store", "write_meta"):
+            with self.backend() as mod:
+                setattr(mod, name, fail)
+                self.put_racing(mod, tree, code=2)
+            self.assertEqual(self.read(os.path.join(tree, "a.txt")), "a")
+            self.assertEqual(self.blobs(), [], name)
+
+    def test_contents_reach_the_disk_before_the_original_goes(self):
+        path = self.write(os.path.join(self.tmp, "home", "a.txt"), "a")
+        events = []
+        with self.backend() as mod:
+            fsync, unlink = os.fsync, os.unlink
+            def spy_fsync(fd):
+                events.append("dir" if os.path.isdir("/proc/self/fd/%d" % fd) else "file")
+                fsync(fd)
+            def spy_unlink(p, **kw):
+                if os.path.dirname(p) == os.path.dirname(path):
+                    events.append("delete")
+                unlink(p, **kw)
+            mod.os.fsync, mod.os.unlink = spy_fsync, spy_unlink
+            try:
+                self.put_racing(mod, path)
+            finally:
+                mod.os.fsync, mod.os.unlink = fsync, unlink
+        self.assertEqual(events, ["file", "file", "dir", "dir", "dir", "delete"])
+
+    def test_file_changing_while_it_is_read_is_not_stored(self):
+        path = self.write(os.path.join(self.tmp, "home", "log.txt"), "one")
+        with self.backend() as mod:
+            put = mod.put_stream
+            def racing(source, *args, **kw):
+                meta = put(source, *args, **kw)
+                with open(path, "a") as fh:
+                    fh.write(" two")
+                return meta
+            mod.put_stream = racing
+            self.assertIn("changed while", self.put_racing(mod, path, code=2))
+        self.assertEqual(self.read(path), "one two")
+        self.assertEqual(self.blobs(), [])
+
+    def test_restore_never_overwrites_nor_loses(self):
+        path = self.write(os.path.join(self.tmp, "home", "a.txt"), "mine")
+        self.cli("put", path)
+        self.write(path, "other")
+        self.write(path + ".part", "download")
+        self.cli("unlock", input=PASSWORD + "\n")
+        item = self.items()["a.txt"]["id"]
+        with self.backend() as mod:
+            def fail(fd):
+                raise OSError("disk full")
+            fsync, mod.os.fsync = os.fsync, fail
+            try:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(mod.main(["restore", item]), 2)
+            finally:
+                mod.os.fsync = fsync
+        self.assertIn("a.txt", self.items(), "the drawer keeps what did not get out")
+        target = json.loads(self.cli("restore", "--json", item).stdout)[0]
+        self.assertEqual(self.read(target), "mine")
+        self.assertEqual(os.path.basename(target), "a (2).txt")
+        self.assertEqual(self.read(path), "other")
+        self.assertEqual(self.read(path + ".part"), "download")
+
+    # ------------------------------------------------------- from the audit
+
+    def unlock(self):
+        self.cli("unlock", input=PASSWORD + "\n")
+
+    def put_text(self, name, text, *args):
+        return json.loads(self.cli("put", "-", "--name=" + name, "--json", *args, input=text).stdout)[0]["id"]
+
+    def path_of(self, item):
+        return json.loads(self.cli("path", "--json", item).stdout)[0]
+
+    def run_dir(self):
+        with self.backend() as mod:
+            return mod.runtime_dir()
+
+    def test_lock_waits_for_a_running_unlock(self):
+        run = self.run_dir()
+        for delay in (0, 0.05, 0.1, 0.2):
+            unlock = subprocess.Popen([sys.executable, CLI, "unlock"], env=self.env, stdin=subprocess.PIPE)
+            unlock.stdin.write(PASSWORD.encode() + b"\n")
+            unlock.stdin.close()
+            with open(run + ".lock", "a") as fh:  # until it holds the lock
+                import fcntl
+                import time
+                end = time.time() + 10
+                while time.time() < end and unlock.poll() is None:
+                    try:
+                        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(fh, fcntl.LOCK_UN)
+                        time.sleep(0.002)
+                    except BlockingIOError:
+                        break
+            time.sleep(delay)
+            self.cli("lock")
+            unlock.wait()
+            self.assertFalse(os.path.exists(run), "nothing decrypted may outlive the lock")
+
+    def test_lock_beside_running_decrypts_leaves_nothing(self):
+        ids = [self.put_text("f%d.txt" % n, "x" * 200000) for n in range(6)]
+        run = self.run_dir()
+        for _ in range(3):
+            self.unlock()
+            busy = [subprocess.Popen([sys.executable, CLI] + command, env=self.env,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    for command in (["path"] + ids, ["list", "--previews"], ["sync"], ["path"] + ids[::-1])]
+            self.cli("lock")
+            for proc in busy:
+                proc.wait()
+            self.assertFalse(os.path.exists(run))
+
+    def test_any_file_name_survives_being_opened(self):
+        self.unlock()
+        for name in (".stamp", "-x.txt", "\u00f1" * 118 + ".txt", "a#b?c%41.txt", "<img src=x>.txt"):
+            item = self.put_text(name, "precious")
+            path = self.path_of(item)
+            self.cli("sync")
+            self.cli("lock")
+            self.unlock()
+            self.assertEqual(self.read(self.path_of(item)), "precious", name)
+            self.assertTrue(path.endswith(name))
+
+    def test_name_that_is_not_utf8(self):
+        raw = os.fsencode(os.path.join(self.tmp, "home")) + b"/caf\xe9.txt"
+        with open(raw, "w") as fh:
+            fh.write("x")
+        self.cli("put", os.fsdecode(raw))
+        self.assertFalse(os.path.exists(raw))
+        self.unlock()
+        item = self.items()["caf\ufffd.txt"]["id"]
+        self.assertEqual(self.read(self.path_of(item)), "x")
+        self.cli("restore", "--json", item)
+        self.assertTrue(os.path.exists(raw), "back under its very name")
+
+    def test_restore_keeps_mode_and_date_and_the_last_edit(self):
+        path = self.write(os.path.join(self.tmp, "home", "run.sh"), "old")
+        os.chmod(path, 0o755)
+        os.utime(path, (10**9, 10**9))
+        self.cli("put", path)
+        self.unlock()
+        self.cli("restore", self.items()["run.sh"]["id"])
+        self.assertEqual((os.stat(path).st_mode & 0o777, int(os.stat(path).st_mtime)), (0o755, 10**9))
+        self.cli("put", path)
+        item = self.items()["run.sh"]["id"]
+        self.write(self.path_of(item), "edited")
+        self.cli("restore", item)
+        self.assertEqual(self.read(path), "edited")
+
+    def test_edits_survive_a_store_that_cannot_be_written(self):
+        item = self.put_text("a.txt", "old")
+        other = self.put_text("b.txt", "old")
+        self.unlock()
+        for each in (item, other):
+            self.write(self.path_of(each), "secret edit")
+        blobs = os.path.join(self.env["OMA_GAMI_STORE"], "d")
+        os.chmod(blobs, 0o500)
+        try:
+            self.assertEqual(self.cli("lock", check=False).returncode, 6)
+        finally:
+            os.chmod(blobs, 0o700)
+        aside = self.run_dir() + ".unsaved"
+        self.assertFalse(os.path.exists(self.run_dir()))
+        for root, _, files in os.walk(aside):
+            for name in files:
+                with open(os.path.join(root, name), "rb") as fh:
+                    self.assertNotIn(b"secret edit", fh.read(), "kept aside encrypted only")
+        self.unlock()
+        for each in (item, other):
+            self.assertEqual(self.read(self.path_of(each)), "secret edit")
+        self.assertFalse(os.path.exists(aside))
+        self.assertEqual(len(self.blobs()), 4, "the old contents are gone")
+
+    def test_power_cut_during_sync_leaves_one_whole_version(self):
+        for step in ("write_meta", "commit_store"):
+            item = self.put_text(step, "short")
+            self.unlock()
+            self.write(self.path_of(item), "much longer than it was")
+            with self.backend() as mod:
+                def cut(*args):
+                    os._exit(9)
+                pid = os.fork()
+                if pid == 0:
+                    setattr(mod, step, cut)
+                    mod.main(["sync"])
+                    os._exit(0)
+                self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 9)
+            shutil.rmtree(self.run_dir())
+            self.unlock()
+            self.assertIn(self.read(self.path_of(item)), ("short", "much longer than it was"))
+
+    def test_file_saved_beside_an_opened_one_goes_in(self):
+        item = self.put_text("a.txt", "a")
+        self.unlock()
+        folder = os.path.dirname(self.path_of(item))
+        self.write(os.path.join(folder, "export.pdf"), "new")
+        self.write(os.path.join(folder, ".~lock.a.txt#"), "junk")
+        self.write(os.path.join(folder, "a.txt~"), "junk")
+        self.cli("lock")
+        self.unlock()
+        self.assertEqual(set(self.items()), {"a.txt", "export.pdf"})
+
+    def test_own_copy_pasted_back_restores_outside_the_runtime(self):
+        self.unlock()
+        path = self.path_of(self.put_text("a.txt", "a"))
+        copy = json.loads(self.cli("put", "--json", path).stdout)[0]["id"]
+        self.assertTrue(os.path.exists(path))
+        target = json.loads(self.cli("restore", "--json", copy).stdout)[0]
+        self.assertEqual(target, os.path.join(self.tmp, "home", "Downloads", "a.txt"))
+
+    def test_the_drawer_does_not_go_into_itself(self):
+        for path in (self.tmp, self.env["OMA_GAMI_STORE"], os.path.join(self.env["OMA_GAMI_STORE"], "key")):
+            self.assertEqual(self.cli("put", path, check=False).returncode, 2)
+        self.assertTrue(os.path.exists(os.path.join(self.env["OMA_GAMI_STORE"], "key")))
+
+    def test_one_bad_path_does_not_hide_the_good_ones(self):
+        path = self.write(os.path.join(self.tmp, "home", "a.txt"), "a")
+        proc = self.cli("put", "--json", os.path.join(self.tmp, "nope"), path, check=False)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual([m["name"] for m in json.loads(proc.stdout)], ["a.txt"])
+        self.assertFalse(os.path.exists(path))
+
+    def test_item_in_a_folder_that_is_gone_shows_at_the_top(self):
+        self.unlock()
+        folder = json.loads(self.cli("mkdir", "--json", "--", "-F").stdout)[0]["id"]
+        self.put_text("a.txt", "a", "--folder", folder)
+        for sub in ("d", "i"):
+            os.unlink(os.path.join(self.env["OMA_GAMI_STORE"], sub, folder))
+        self.assertEqual(self.items()["a.txt"]["parent"], "")
+
+    def test_setup_never_replaces_a_key_with_files(self):
+        self.fake_system()
+        item = self.put_text("a.txt", "a")
+        store = self.env["OMA_GAMI_STORE"]
+        with open(os.path.join(store, "pub")) as fh:
+            pub = fh.read()
+        os.unlink(os.path.join(store, "pub"))
+        rest = [("Move it to the bottom?", "n"), ("screenshot", "n")]
+        self.on_terminal(["setup"], [("Current password", "wrong one"), ("Current password", PASSWORD)] + rest)
+        with open(os.path.join(store, "pub")) as fh:
+            self.assertEqual(fh.read().strip(), pub.strip())
+        self.unlock()
+        self.assertEqual(self.read(self.path_of(item)), "a")
+        self.cli("lock")
+        os.unlink(os.path.join(store, "key"))
+        self.assertEqual(self.cli("setup", check=False).returncode, 2)
+        self.assertFalse(os.path.exists(os.path.join(store, "key")))
+
+    def test_second_setup_does_not_replace_the_first(self):
+        store = self.env["OMA_GAMI_STORE"]
+        shutil.rmtree(store)
+        os.makedirs(store)
+        with self.backend() as mod, contextlib.redirect_stdout(io.StringIO()):
+            def meanwhile():
+                mod.choose_password = lambda: "the second one"
+                with mod.session():
+                    mod.make_key(PASSWORD)
+                return "the second one"
+            mod.choose_password = meanwhile
+            mod.create_drawer()
+        self.unlock()
+
+    def test_traces_of_names_glib_leaves_unescaped(self):
+        path = self.write(os.path.join(self.tmp, "home", "a (1), b & c.txt"), "a")
+        recent = self.write(os.path.join(self.tmp, "home", ".local", "share", "recently-used.xbel"),
+                            '<xbel><bookmark href="file://%s/home/a%%20(1),%%20b%%20&amp;%%20c.txt"/>'
+                            '<bookmark href="file:///keep"/></xbel>' % self.tmp)
+        os.chmod(recent, 0o600)
+        import hashlib
+        uri = "file://%s/home/a%%20(1),%%20b%%20&%%20c.txt" % self.tmp
+        thumb = self.write(os.path.join(self.tmp, "home", ".cache", "thumbnails", "normal",
+                                        hashlib.md5(uri.encode()).hexdigest() + ".png"), "")
+        self.cli("put", path)
+        self.assertFalse(os.path.exists(thumb))
+        self.assertNotIn("(1)", self.read(recent))
+        self.assertIn("keep", self.read(recent))
+        self.assertEqual(os.stat(recent).st_mode & 0o777, 0o600)
+
+    def test_a_download_that_fails_stores_nothing(self):
+        self.assertEqual(self.cli("put-url", "http://127.0.0.1:9/x", check=False).returncode, 2)
+        self.assertEqual(self.blobs(), [])
+
+    def test_terminated_put_takes_back_what_went_in(self):
+        import signal
+        path = self.write(os.path.join(self.tmp, "home", "a.txt"), "a")
+        with self.backend() as mod:
+            pid = os.fork()
+            if pid == 0:
+                mod.commit_store = lambda: os.kill(os.getpid(), signal.SIGTERM)
+                try:
+                    mod.main(["put", path])
+                finally:
+                    os._exit(0)
+            os.waitpid(pid, 0)
+        self.assertEqual(self.read(path), "a")
+        self.assertEqual(self.blobs(), [])
 
     def setup_store(self):
         # `setup` asks twice on the terminal; drive its pieces instead.

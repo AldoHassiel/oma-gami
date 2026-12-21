@@ -46,5 +46,14 @@
   "passwd.cancel": "Cancel",
   "passwd.save": "Change",
   "passwd.done": "Drawer password changed",
-  "menu.flapWindows": "Fold: show windows"
+  "menu.flapWindows": "Fold: show windows",
+  "notify.kept": "Some originals are still in place: they changed or could not be deleted.",
+  "notify.notStored": "Could not store it. The original was not touched.",
+  "menu.deleteSure": "Delete for good?",
+  "notify.partly": "Some could not be stored and are still where they were. The rest went in.",
+  "notify.notOpened": "Could not open it",
+  "notify.notRestored": "Could not restore it. It is still in the drawer.",
+  "notify.notDeleted": "Could not delete it",
+  "notify.editsKept": "Some edits could not be saved: is the disk full? They are kept encrypted in memory and go in the next time you unlock. Do that before you restart.",
+  "notify.editsLost": "Some edits could not be saved when the drawer locked."
 }

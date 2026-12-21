@@ -5,23 +5,32 @@ Storage model (see .claude/skills/oma-gami/SKILL.md):
 
   <store>/pub        age recipient (public key), plain text
   <store>/key        age identity, encrypted with the drawer password (scrypt)
-  <store>/d/<id>     file contents, encrypted to the recipient
+  <store>/d/<blob>   file contents, encrypted to the recipient
   <store>/i/<id>     metadata (name, origin, date, size, mime), encrypted
-                     separately to the recipient
+                     separately to the recipient; "blob" names the contents
+                     when an edit gave them a new file (else it is the id)
 
 Putting things in only needs the public key, so it never asks for the
 password. Listing, opening and taking things out need the identity, which
 `unlock` decrypts into $XDG_RUNTIME_DIR (tmpfs) and `lock` wipes.
 
-Exit codes: 0 ok, 1 wrong password, 2 error, 3 locked, 4 not set up.
+Every command that touches what is decrypted, or the metadata, takes one lock
+(`session`), so locking never runs in the middle of another command.
+
+Exit codes: 0 ok, 1 wrong password, 2 error, 3 locked, 4 not set up, 5 new
+password refused, 6 locked with edits kept aside (see `rescue`).
 """
 
+import contextlib
 import datetime as dt
+import fcntl
 import importlib
 import json
 import os
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import time
@@ -49,6 +58,7 @@ pty = _Lazy("pty")
 secrets = _Lazy("secrets")
 select = _Lazy("select")
 tempfile = _Lazy("tempfile")
+termios = _Lazy("termios")
 ET = _Lazy("xml.etree.ElementTree")
 
 
@@ -59,11 +69,12 @@ class _LazyUrllib:
 urllib = _LazyUrllib()
 
 DEFAULT_STORE = "/var/lib/ogm"
-EXIT_OK, EXIT_WRONG, EXIT_ERR, EXIT_LOCKED, EXIT_UNSET, EXIT_WEAK = 0, 1, 2, 3, 4, 5
+EXIT_OK, EXIT_WRONG, EXIT_ERR, EXIT_LOCKED, EXIT_UNSET, EXIT_WEAK, EXIT_RESCUED = 0, 1, 2, 3, 4, 5, 6
 MIN_PASSWORD = 8
 CHUNK = 1 << 16
 PREVIEW_LIMIT = 24 * 1024 * 1024
 PREVIEW_TOTAL = 256 * 1024 * 1024
+PREVIEW_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp", "image/avif"}
 
 SPANISH = os.environ.get("LANG", "").startswith("es") or os.environ.get("LANGUAGE", "").startswith("es")
 
@@ -106,6 +117,18 @@ MSG = {
               "El cajón no está configurado. Ejecuta: oma-gami setup"),
     "snapshots": ("%s was on disk: older btrfs snapshots may still hold it.",
                   "%s estaba en el disco: puede seguir en instantáneas anteriores de btrfs."),
+    "repair": ("The drawer's key is there but its public half is missing. Its password puts it back.",
+               "La clave del cajón está, pero falta su mitad pública. Con la contraseña se recupera."),
+    "no_key": ("%s holds files but its key is missing. Nothing was changed: put the file \"key\" back from a backup, or move that folder away to start over.",
+               "%s tiene archivos pero falta su clave. No se ha cambiado nada: recupera el archivo \"key\" de una copia, o aparta esa carpeta para empezar de cero."),
+    "other_user": ("%s belongs to another user. Set OMA_GAMI_STORE to a folder of your own.",
+                   "%s es de otro usuario. Pon en OMA_GAMI_STORE una carpeta tuya."),
+    "holds_drawer": ("%s cannot go into the drawer: the drawer itself is in there.",
+                     "%s no puede ir al cajón: el propio cajón está ahí dentro."),
+    "moving": ("%s changed while it was being stored. Nothing was removed; try again.",
+               "%s cambió mientras se guardaba. No se ha borrado nada; prueba otra vez."),
+    "kept": ("Stored, but %s is still in place: it changed or could not be deleted.",
+             "Guardado, pero %s sigue en su sitio: cambió o no se pudo borrar."),
     "changed": ("Password changed.", "Contraseña cambiada."),
     "get_age": ("oma-gami encrypts with age, which is not installed. Installing it (asks for sudo)…",
                 "oma-gami cifra con age, que no está instalado. Instalándolo (pide sudo)…"),
@@ -172,6 +195,63 @@ def unlocked():
     return os.path.isfile(p_run("id"))
 
 
+def inside(path, folder):
+    path, folder = os.path.realpath(path), os.path.realpath(folder)
+    return path == folder or path.startswith(folder.rstrip("/") + "/")
+
+
+_session_depth = 0
+
+
+@contextlib.contextmanager
+def session(timeout=None):
+    """One command at a time on what is decrypted and on the metadata.
+
+    Without it, a command still running when the drawer locks could write the
+    key or a decrypted file back after the wipe. With a timeout it goes on
+    without the lock when that runs out: locking cannot wait for ever.
+    """
+    global _session_depth
+    if _session_depth:
+        yield
+        return
+    fd = os.open(runtime_dir() + ".lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        if timeout is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() > deadline:
+                        break
+                    time.sleep(0.05)
+        _session_depth += 1
+        try:
+            yield
+        finally:
+            _session_depth -= 1
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def uninterrupted():
+    """Hold off SIGTERM (the shell restarting) for steps that must finish."""
+    try:
+        old = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    except ValueError:  # not the main thread
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, old)
+
+
 def ensure_runtime():
     path = runtime_dir()
     os.makedirs(path, mode=0o700, exist_ok=True)
@@ -203,11 +283,24 @@ def new_id():
             return value
 
 
+def trim_name(name, limit):
+    """Shorten a name to a number of bytes, keeping its extension."""
+    if len(os.fsencode(name)) <= limit:
+        return name
+    stem, ext = os.path.splitext(name)
+    if len(os.fsencode(ext)) > 20:
+        stem, ext = name, ""
+    room = limit - len(os.fsencode(ext))
+    return os.fsencode(stem)[:room].decode("utf-8", "ignore") + ext
+
+
 def safe_name(name):
     name = os.path.basename(str(name or "").replace("\0", "")).strip() or "file"
     if name in (".", ".."):
         name = "file"
-    return name[:200]
+    # A name on disk is any bytes; what is not UTF-8 shows as a mark.
+    name = name.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+    return trim_name(name, 240)
 
 
 # -------------------------------------------------------------------- age
@@ -240,6 +333,14 @@ def age_tty(args, passphrase, timeout=90):
             os.execv(binary, [binary] + args)
         finally:
             os._exit(127)
+    # age prints its prompt before it turns the echo off: a passphrase typed
+    # this fast would come back in the output.
+    try:
+        mode = termios.tcgetattr(fd)
+        mode[3] &= ~termios.ECHO
+        termios.tcsetattr(fd, termios.TCSANOW, mode)
+    except termios.error:
+        pass
     output = b""
     pending = b""
     answered = 0
@@ -249,6 +350,7 @@ def age_tty(args, passphrase, timeout=90):
             remaining = deadline - time.time()
             if remaining <= 0:
                 os.kill(pid, 9)
+                os.waitpid(pid, 0)
                 raise Fail("age timed out")
             ready, _, _ = select.select([fd], [], [], min(remaining, 0.5))
             if not ready:
@@ -275,52 +377,86 @@ def age_tty(args, passphrase, timeout=90):
     return code, output.decode(errors="replace")
 
 
+def part_name(dest):
+    """A temporary name of its own next to dest, so two runs never share one."""
+    return "%s.%s.part" % (dest, new_id())
+
+
 def encrypt_stream(source, dest_path, pad=True):
-    """Encrypt a readable binary stream to dest_path. Returns (size, head)."""
-    tmp = dest_path + ".part"
-    with open(tmp, "wb") as out:
-        proc = subprocess.Popen([age_bin(), "-r", recipient()], stdin=subprocess.PIPE, stdout=out)
-        size = 0
-        head = b""
-        try:
-            while True:
-                chunk = source.read(CHUNK)
-                if not chunk:
-                    break
-                if len(head) < 8192:
-                    head += chunk[: 8192 - len(head)]
-                size += len(chunk)
-                proc.stdin.write(chunk)
-            if pad:
-                # Pad to a bucket so the blob size says little about the file:
-                # at least 64 KiB, then steps of 1/8 of the size's power of two.
-                step = max(1 << 16, 1 << max(0, size.bit_length() - 4))
-                padded = -(-max(size, 1) // step) * step
-                zero = b"\0" * CHUNK
-                left = padded - size
-                while left > 0:
-                    proc.stdin.write(zero[: min(left, CHUNK)])
-                    left -= min(left, CHUNK)
-            proc.stdin.close()
-        except BrokenPipeError:
-            pass
-        if proc.wait() != 0:
-            os.unlink(tmp)
-            raise Fail("age failed to encrypt")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, dest_path)
+    """Encrypt a readable binary stream to dest_path. Returns (size, head).
+
+    The blob is on disk, not just in the cache, before it takes its name.
+    """
+    tmp = part_name(dest_path)
+    proc = None
+    try:
+        with open(tmp, "wb") as out:
+            proc = subprocess.Popen([age_bin(), "-r", recipient()], stdin=subprocess.PIPE, stdout=out)
+            size = 0
+            head = b""
+            try:
+                while True:
+                    chunk = source.read(CHUNK)
+                    if not chunk:
+                        break
+                    if len(head) < 8192:
+                        head += chunk[: 8192 - len(head)]
+                    size += len(chunk)
+                    proc.stdin.write(chunk)
+                if pad:
+                    # Pad to a bucket so the blob size says little about the file:
+                    # at least 64 KiB, then steps of 1/8 of the size's power of two.
+                    step = max(1 << 16, 1 << max(0, size.bit_length() - 4))
+                    padded = -(-max(size, 1) // step) * step
+                    zero = b"\0" * CHUNK
+                    left = padded - size
+                    while left > 0:
+                        proc.stdin.write(zero[: min(left, CHUNK)])
+                        left -= min(left, CHUNK)
+                proc.stdin.close()
+            except BrokenPipeError:
+                raise Fail("age stopped before the end")
+            if proc.wait() != 0:
+                raise Fail("age failed to encrypt")
+            os.fsync(out.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dest_path)
+    except BaseException:
+        if proc and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        _unlink(tmp)
+        raise
     return size, head
 
 
 def encrypt_bytes(data, dest_path):
-    tmp = dest_path + ".part"
-    with open(tmp, "wb") as out:
-        proc = subprocess.run([age_bin(), "-r", recipient()], input=data, stdout=out)
-    if proc.returncode != 0:
-        os.unlink(tmp)
-        raise Fail("age failed to encrypt")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, dest_path)
+    import io
+    encrypt_stream(io.BytesIO(data), dest_path, pad=False)
+
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def commit_store():
+    """Make the names of what was just stored durable; the contents already are."""
+    for path in (p_store("d"), p_store("i"), store_dir()):
+        fsync_dir(path)
+
+
+def write_durable(path, data):
+    tmp = part_name(path)
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+    fsync_dir(os.path.dirname(path))
 
 
 def decrypt_bytes(path):
@@ -330,25 +466,140 @@ def decrypt_bytes(path):
     return proc.stdout
 
 
-def decrypt_to(path, dest, size):
-    tmp = dest + ".part"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as out:
-        proc = subprocess.Popen([age_bin(), "-d", "-i", p_run("id"), path], stdout=subprocess.PIPE)
-        left = size
-        while True:
-            chunk = proc.stdout.read(CHUNK)
-            if not chunk:
-                break
-            if left > 0:
-                out.write(chunk[:left])
-                left -= min(left, len(chunk))
-        if proc.wait() != 0:
-            out.close()
-            os.unlink(tmp)
-            raise Fail("age failed to decrypt")
-    os.replace(tmp, dest)
+def decrypt_to(path, dest, size, replace=True):
+    """Decrypt a blob to dest, whole or not at all. With replace=False it
+    never takes the place of a file that is already there: it returns the
+    free name it used instead."""
+    tmp = os.path.join(os.path.dirname(dest), ".oma-gami-" + new_id())
+    proc = None
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            proc = subprocess.Popen([age_bin(), "-d", "-i", p_run("id"), path], stdout=subprocess.PIPE)
+            left = size
+            while True:
+                chunk = proc.stdout.read(CHUNK)
+                if not chunk:
+                    break
+                if left > 0:
+                    out.write(chunk[:left])
+                    left -= min(left, len(chunk))
+            if proc.wait() != 0 or left > 0:
+                raise Fail("age failed to decrypt")
+            out.flush()
+            os.fsync(out.fileno())
+        if replace:
+            os.replace(tmp, dest)
+        else:
+            dest = rename_free(tmp, dest)
+    except BaseException:
+        if proc and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        _unlink(tmp)
+        raise
     return dest
+
+
+def rename_free(source, dest):
+    """Rename to dest, or to "dest (2)"… if it is taken, never over a file."""
+    while True:
+        target = unique_path(dest)
+        try:
+            os.link(source, target, follow_symlinks=False)
+        except FileExistsError:
+            continue
+        except OSError:
+            # No hard links here (a FAT stick): the check above has to do.
+            os.rename(source, target)
+            return target
+        os.unlink(source)
+        return target
+
+
+# ------------------------------------------------------------- originals
+
+def identity(st):
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def store_file(path, name, pad, parent, stored, originals, follow=False, own=False):
+    """Store one file, noting exactly which file was read, for remove_exact."""
+    flags = os.O_RDONLY | os.O_NONBLOCK | (0 if follow else os.O_NOFOLLOW)
+    with os.fdopen(os.open(path, flags), "rb") as fh:
+        before = os.fstat(fh.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise Fail("not a regular file: %s" % path)
+        # A copy the drawer itself opened has no place on disk to go back to.
+        meta = put_stream(fh, name, "drawer" if own else path, "created" if own else "disk", pad=pad, parent=parent,
+                          extra={"mode": stat.S_IMODE(before.st_mode) & 0o777, "mtime": before.st_mtime_ns})
+        stored.append(meta)
+        after = os.fstat(fh.fileno())
+    if identity(before) != identity(after) or before.st_ctime_ns != after.st_ctime_ns or meta["size"] != after.st_size:
+        raise Fail(t("moving", path))
+    originals.append((path, after))
+
+
+def store_tree(path, parent, pad, stored, originals, folders):
+    """A directory goes in as a folder holding its files and subfolders."""
+    folders.append((path, os.lstat(path)))
+    folder = make_folder(os.path.basename(path.rstrip("/")) or "folder", path, parent)
+    stored.append(folder)
+    for entry in sorted(os.listdir(path)):
+        full = os.path.join(path, entry)
+        if os.path.islink(full):
+            continue
+        if os.path.isdir(full):
+            store_tree(full, folder["id"], pad, stored, originals, folders)
+        elif os.path.isfile(full):
+            store_file(full, entry, pad, folder["id"], stored, originals)
+
+
+def remove_exact(path, seen):
+    """Delete the file that was stored and no other. Returns whether it did.
+
+    Between looking at a name and unlinking it, another file may take it. So
+    it is first renamed aside, which picks up whatever is there now; it is
+    deleted only if it is the very file that was read, and put back if not.
+    """
+    try:
+        if identity(os.lstat(path)) != identity(seen):
+            return False
+        aside = os.path.join(os.path.dirname(path), ".oma-gami-" + new_id())
+        os.rename(path, aside)
+    except OSError:
+        return False
+    try:
+        if identity(os.lstat(aside)) == identity(seen):
+            os.unlink(aside)
+            return True
+    except OSError:
+        pass
+    try:
+        rename_free(aside, path)
+    except OSError as error:
+        print("oma-gami: %s is now %s: %s" % (path, aside, error), file=sys.stderr)
+    return False
+
+
+def remove_originals(originals, folders):
+    """Delete what was stored, file by file. Anything that appeared or changed
+    since is left alone, and so are the folders holding it. Returns the paths
+    still in place."""
+    kept = []
+    gone = []
+    for path, seen in originals:
+        (gone if remove_exact(path, seen) else kept).append(path)
+    for path, seen in reversed(folders):
+        try:
+            now = os.lstat(path)
+            if (now.st_dev, now.st_ino) != (seen.st_dev, seen.st_ino):
+                raise OSError("replaced")
+            os.rmdir(path)  # only ever an empty one
+        except OSError:
+            kept.append(path)
+    scrub_traces(paths=gone + [path for path, _ in folders if path not in kept])
+    return kept
 
 
 # ------------------------------------------------------------- metadata
@@ -374,7 +625,11 @@ def sniff_mime(name, head):
 
 
 def write_meta(item_id, meta):
-    encrypt_bytes(json.dumps(meta, ensure_ascii=False).encode(), p_store("i", item_id))
+    encrypt_bytes(json.dumps(meta).encode(), p_store("i", item_id))
+
+
+def blob_of(meta):
+    return p_store("d", valid_id(meta.get("blob") or meta["id"]))
 
 
 def read_meta(item_id):
@@ -383,7 +638,7 @@ def read_meta(item_id):
     return meta
 
 
-def put_stream(source, name, origin, kind, pad=True, parent=""):
+def put_stream(source, name, origin, kind, pad=True, parent="", extra=None):
     require_configured()
     for sub in ("d", "i"):
         os.makedirs(p_store(sub), mode=0o700, exist_ok=True)
@@ -400,12 +655,29 @@ def put_stream(source, name, origin, kind, pad=True, parent=""):
         "mime": "inode/directory" if kind == "folder" else sniff_mime(name, head),
         "parent": parent or "",
     }
+    meta.update(extra or {})
     try:
         write_meta(item_id, meta)
-    except Exception:
-        os.unlink(p_store("d", item_id))
+    except BaseException:
+        _unlink(p_store("d", item_id))
         raise
     meta["id"] = item_id
+    return meta
+
+
+def put_command(command, name, origin, kind, parent=""):
+    """Store what a command prints, or nothing at all if it fails."""
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE)
+    try:
+        meta = put_stream(proc.stdout, name, origin, kind, parent=parent)
+        if proc.wait() != 0:
+            remove_item(meta)
+            raise Fail("%s failed" % command[0])
+        commit_store()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
     return meta
 
 
@@ -413,7 +685,7 @@ def all_ids():
     folder = p_store("i")
     if not os.path.isdir(folder):
         return []
-    return [n for n in os.listdir(folder) if re.fullmatch(r"[a-z2-7]{20}", n) and os.path.isfile(p_store("d", n))]
+    return [n for n in os.listdir(folder) if re.fullmatch(r"[a-z2-7]{20}", n)]
 
 
 def check_folder(folder):
@@ -461,15 +733,38 @@ def load_index():
         if meta is None:
             try:
                 meta = read_meta(item_id)
-            except Exception:
+            except (Fail, ValueError, OSError) as error:
+                print("oma-gami: cannot read item %s: %s" % (item_id, error), file=sys.stderr)
                 continue
         fresh[item_id] = meta
     if fresh != cache:
-        fd = os.open(cache_path + ".part", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as fh:
-            json.dump(fresh, fh, ensure_ascii=False)
-        os.replace(cache_path + ".part", cache_path)
+        save_index(fresh)
+    # What is in a folder that is gone shows at the top, never nowhere.
+    for meta in fresh.values():
+        parent = meta.get("parent")
+        if parent and fresh.get(parent, {}).get("kind") != "folder":
+            meta["parent"] = ""
     return fresh
+
+
+def save_index(index):
+    path = p_run("index.json")
+    with open(path + ".part", "w") as fh:
+        json.dump(index, fh)
+    os.replace(path + ".part", path)
+
+
+def change_index(item_id, meta):
+    """Set an item in the cached index, or drop it with None."""
+    try:
+        with open(p_run("index.json")) as fh:
+            cache = json.load(fh)
+    except (OSError, ValueError):
+        return  # no cache: the next listing builds it
+    cache.pop(item_id, None)
+    if meta is not None:
+        cache[item_id] = meta
+    save_index(cache)
 
 
 def get_meta(item_id):
@@ -479,41 +774,45 @@ def get_meta(item_id):
     return index[item_id]
 
 
-def drop_from_index(item_id):
-    try:
-        with open(p_run("index.json")) as fh:
-            cache = json.load(fh)
-        cache.pop(item_id, None)
-        with open(p_run("index.json"), "w") as fh:
-            json.dump(cache, fh, ensure_ascii=False)
-    except (OSError, ValueError):
-        pass
-
-
 # ---------------------------------------------------------------- traces
 
-def file_uri(path):
-    return "file://" + urllib.parse.quote(os.path.abspath(path))
+def file_uris(path):
+    """The ways programs write a path as a URI: GLib and Qt leave different
+    marks unescaped, and a thumbnail is named by the hash of the result."""
+    raw = os.fsencode(os.path.abspath(path))
+    return {"file://" + urllib.parse.quote(raw, safe=safe)
+            for safe in ("/", "/!$&'()*+,=:@~", "/!$&'()*+,=:@~;")}
+
+
+def uri_path(uri):
+    return os.fsdecode(urllib.parse.unquote_to_bytes(uri[7:])) if uri.startswith("file://") else ""
 
 
 def scrub_traces(paths=(), prefixes=()):
     """Forget thumbnails and recent-file entries of the given files.
 
-    Best effort: what each app keeps on its own is out of reach.
+    Best effort: what each app keeps on its own is out of reach, and failing
+    here must not make what was already stored look like an error.
     """
-    home = os.path.expanduser("~")
-    uris = {file_uri(p) for p in paths}
-    uri_prefixes = [file_uri(p).rstrip("/") + "/" for p in prefixes]
+    try:
+        _scrub_traces({os.path.abspath(p) for p in paths}, tuple(os.path.abspath(p) + "/" for p in prefixes))
+    except (OSError, ValueError, ET.ParseError) as error:
+        print("oma-gami: could not clear every trace: %s" % error, file=sys.stderr)
 
+
+def _scrub_traces(paths, prefixes):
+    if not paths and not prefixes:
+        return
+    home = os.path.expanduser("~")
     thumbs = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(home, ".cache"), "thumbnails")
     if os.path.isdir(thumbs):
-        hashes = {hashlib.md5(u.encode()).hexdigest() + ".png" for u in uris}
+        hashes = {hashlib.md5(u.encode()).hexdigest() + ".png" for p in paths for u in file_uris(p)}
         for root, _, files in os.walk(thumbs):
             for name in files:
                 full = os.path.join(root, name)
                 if name in hashes:
                     _unlink(full)
-                elif uri_prefixes and name.endswith(".png"):
+                elif prefixes and name.endswith(".png"):
                     # Thumbnails of files under a prefix are named by the hash
                     # of their URI, which we no longer know: read the URI the
                     # PNG records in its Thumb::URI text chunk.
@@ -523,20 +822,18 @@ def scrub_traces(paths=(), prefixes=()):
                     except OSError:
                         continue
                     match = re.search(rb"Thumb::URI\x00([^\x00]+)", blob)
-                    if match and any(match.group(1).decode(errors="ignore").startswith(p) for p in uri_prefixes):
+                    # The chunk's checksum follows the URI; a prefix ignores it.
+                    if match and uri_path(match.group(1).decode("latin-1")).startswith(prefixes):
                         _unlink(full)
 
     recent = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local/share"), "recently-used.xbel")
     if os.path.isfile(recent):
-        try:
-            tree = ET.parse(recent)
-        except ET.ParseError:
-            return
+        tree = ET.parse(recent)
         root = tree.getroot()
         removed = False
         for bookmark in list(root.findall("bookmark")):
-            href = bookmark.get("href", "")
-            if href in uris or any(href.startswith(p) for p in uri_prefixes):
+            path = uri_path(bookmark.get("href", ""))
+            if path in paths or (prefixes and path.startswith(prefixes)):
                 root.remove(bookmark)
                 removed = True
         if removed:
@@ -545,6 +842,7 @@ def scrub_traces(paths=(), prefixes=()):
                 ET.register_namespace(prefix, uri)
             tmp = recent + ".oma-gami"
             tree.write(tmp, encoding="UTF-8", xml_declaration=True)
+            shutil.copymode(recent, tmp)
             os.replace(tmp, recent)
 
 
@@ -571,7 +869,7 @@ def wipe_file(path):
 # --------------------------------------------------------------- commands
 
 def out(obj):
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.write(json.dumps(obj) + "\n")
 
 
 def cmd_status(args):
@@ -809,6 +1107,9 @@ def choose_password():
 
 def create_drawer():
     store = store_dir()
+    if os.path.isdir(store) and os.stat(store).st_uid not in (0, os.getuid()):
+        # /var/lib/ogm is one per computer: never take someone else's.
+        raise Fail(t("other_user", store))
     if not os.path.isdir(store) or not os.access(store, os.W_OK):
         print(t("create_store", store))
         user = "%d:%d" % (os.getuid(), os.getgid())
@@ -816,24 +1117,54 @@ def create_drawer():
         if code != 0:
             raise Fail("could not create %s" % store)
     print()
+    # A new key would shut out for good whatever the old one encrypted.
+    if os.path.isfile(p_store("key")):
+        return repair_drawer()
+    if all_ids():
+        raise Fail(t("no_key", store))
     first = choose_password()
+    with session():
+        # Another setup may have finished in another terminal meanwhile.
+        if configured():
+            print(t("already", store))
+        else:
+            make_key(first)
+
+
+def repair_drawer():
+    """Work the public key out again from the private one."""
+    print(t("repair"))
+    with workdir() as work:
+        identity = os.path.join(work, "id")
+        while age_tty(["-d", "-o", identity, p_store("key")], getpass.getpass(t("pw_current")))[0] != 0:
+            print(t("wrong"))
+        write_durable(p_store("pub"), subprocess.check_output([age_bin("age-keygen"), "-y", identity]))
+
+
+@contextlib.contextmanager
+def workdir():
+    """A folder in memory for a bare key, wiped on the way out."""
     ensure_runtime()
     work = tempfile.mkdtemp(dir=runtime_dir())
     try:
-        identity = os.path.join(work, "id")
-        if subprocess.call([age_bin("age-keygen"), "-o", identity], stderr=subprocess.DEVNULL) != 0:
-            raise Fail("age-keygen failed")
-        pub = subprocess.check_output([age_bin("age-keygen"), "-y", identity]).decode().strip()
-        set_password(identity, first)
-        with open(p_store("pub"), "w") as fh:
-            fh.write(pub + "\n")
-        for sub in ("d", "i"):
-            os.makedirs(p_store(sub), mode=0o700, exist_ok=True)
+        yield work
     finally:
         for root, _, files in os.walk(work):
             for name in files:
                 wipe_file(os.path.join(root, name))
         shutil.rmtree(work, ignore_errors=True)
+
+
+def make_key(first):
+    with workdir() as work:
+        identity = os.path.join(work, "id")
+        if subprocess.call([age_bin("age-keygen"), "-o", identity], stderr=subprocess.DEVNULL) != 0:
+            raise Fail("age-keygen failed")
+        pub = subprocess.check_output([age_bin("age-keygen"), "-y", identity]).decode().strip()
+        for sub in ("d", "i"):
+            os.makedirs(p_store(sub), mode=0o700, exist_ok=True)
+        set_password(identity, first)
+        write_durable(p_store("pub"), (pub + "\n").encode())
 
 
 def set_password(identity_path, password):
@@ -866,6 +1197,7 @@ def set_password(identity_path, password):
     with open(tmp, "rb") as fh:
         os.fsync(fh.fileno())
     os.replace(tmp, p_store("key"))
+    fsync_dir(store_dir())
 
 
 def cmd_unlock(args):
@@ -882,25 +1214,116 @@ def cmd_unlock(args):
         return EXIT_WRONG
     os.chmod(tmp, 0o600)
     os.replace(tmp, p_run("id"))
+    recover()
+    # Left behind by a power cut halfway through storing something.
+    for sub in ("d", "i"):
+        with contextlib.suppress(OSError), os.scandir(p_store(sub)) as entries:
+            for entry in entries:
+                if entry.name.endswith(".part") and time.time() - entry.stat().st_mtime > 86400:
+                    _unlink(entry.path)
     return EXIT_OK
+
+
+def p_rescue(*parts):
+    return os.path.join(runtime_dir() + ".unsaved", *parts)
+
+
+def rescue(item_id, meta, path):
+    """An edit that could not go back into the store (a full disk) is kept
+    encrypted in memory, and `recover` puts it in on the next unlock."""
+    for sub in ("d", "i"):
+        os.makedirs(p_rescue(sub), mode=0o700, exist_ok=True)
+    blob = new_id()
+    with open(path, "rb") as fh:
+        stored = edited_meta(meta, blob, *encrypt_stream(fh, p_rescue("d", blob)))
+    encrypt_bytes(json.dumps(stored).encode(), p_rescue("i", item_id))
+
+
+def recover():
+    if not os.path.isdir(p_rescue("i")):
+        return
+    for item_id in os.listdir(p_rescue("i")):
+        try:
+            stored = json.loads(decrypt_bytes(p_rescue("i", valid_id(item_id))).decode())
+            old = blob_of(read_meta(item_id))
+            with open(p_rescue("d", valid_id(stored["blob"])), "rb") as fh:
+                write_durable(p_store("d", stored["blob"]), fh.read())
+            write_meta(item_id, stored)
+            commit_store()
+            _unlink(old)
+            _unlink(p_rescue("i", item_id))
+            _unlink(p_rescue("d", stored["blob"]))
+        except (Fail, OSError, ValueError) as error:
+            print("oma-gami: an edit is still waiting to be saved: %s" % error, file=sys.stderr)
+    if not os.listdir(p_rescue("i")):
+        shutil.rmtree(p_rescue(), ignore_errors=True)
+
+
+SCRATCH = re.compile(r"^[.#]|^~\$|~$|\.(tmp|part|swp|bak|lock)$", re.I)
+
+
+def adopt_new():
+    """Files an app saved beside an opened copy ("Save as") go in as well:
+    locking would otherwise wipe the only copy."""
+    if not os.path.isdir(p_run("open")):
+        return
+    index = load_index()
+    for item_id in os.listdir(p_run("open")):
+        meta = index.get(item_id)
+        if not meta:
+            continue
+        for name in os.listdir(p_run("open", item_id)):
+            path = p_run("open", item_id, name)
+            if name == safe_name(meta["name"]) or SCRATCH.search(name) or os.path.islink(path) or not os.path.isfile(path):
+                continue
+            with open(path, "rb") as fh:
+                put_stream(fh, name, "drawer", "created", parent=meta.get("parent", ""))
+            commit_store()
+
+
+def save_opened():
+    """Put every edit back before a wipe. Returns the exit code for `lock`."""
+    code = EXIT_OK
+    failed = {}
+    for _ in range(3):  # again while something is still being saved
+        failed = {}
+        if not sync_opened(failed):
+            break
+    for item_id, (meta, path, error) in failed.items():
+        print("oma-gami: could not save %s back: %s" % (item_id, error), file=sys.stderr)
+        try:
+            rescue(item_id, meta, path)
+            code = code or EXIT_RESCUED
+        except (Fail, OSError) as again:
+            print("oma-gami: nor keep it aside: %s" % again, file=sys.stderr)
+            code = EXIT_ERR
+    try:
+        adopt_new()
+    except (Fail, OSError) as error:
+        print("oma-gami: could not save a new file: %s" % error, file=sys.stderr)
+        code = EXIT_ERR
+    return code
 
 
 def cmd_lock(args):
-    # Whatever was saved in an opened copy goes back in before it is wiped.
-    if configured() and unlocked():
-        try:
-            sync_opened()
-        except Exception as error:
-            print("oma-gami: could not save changes back: %s" % error, file=sys.stderr)
-    folder = runtime_dir()
-    opened = p_run("open")
-    if os.path.isdir(folder):
-        for root, _, files in os.walk(folder):
-            for name in files:
-                wipe_file(os.path.join(root, name))
-        scrub_traces(prefixes=[opened, p_run("prev")])
-        shutil.rmtree(folder, ignore_errors=True)
-    return EXIT_OK
+    code = EXIT_OK
+    with uninterrupted(), session(timeout=20):
+        # Whatever was saved in an opened copy goes back in before it is wiped,
+        # and nothing that goes wrong there may stop the wipe.
+        if configured() and unlocked():
+            try:
+                code = save_opened()
+            except Exception as error:
+                print("oma-gami: could not save changes back: %s" % error, file=sys.stderr)
+                code = EXIT_ERR
+        folder = runtime_dir()
+        if os.path.isdir(folder):
+            for root, _, files in os.walk(folder):
+                for name in files:
+                    wipe_file(os.path.join(root, name))
+            shutil.rmtree(folder, ignore_errors=True)
+            scrub_traces(prefixes=[p_run("open"), p_run("prev")])
+    return code
 
 
 def cmd_grace(args):
@@ -928,9 +1351,7 @@ def cmd_passwd(args):
     else:
         current = getpass.getpass(t("pw_current"))
         new = None
-    ensure_runtime()
-    work = tempfile.mkdtemp(dir=runtime_dir())
-    try:
+    with workdir() as work:
         identity = os.path.join(work, "id")
         code, _ = age_tty(["-d", "-o", identity, p_store("key")], current)
         if code != 0:
@@ -951,84 +1372,75 @@ def cmd_passwd(args):
         set_password(identity, new)
         # A new password ends the 10 minutes without one.
         _unlink(p_run("grace"))
-    finally:
-        for root, _, files in os.walk(work):
-            for name in files:
-                wipe_file(os.path.join(root, name))
-        shutil.rmtree(work, ignore_errors=True)
     print(t("changed"))
     return EXIT_OK
 
 
-def put_tree(path, parent, pad, keep, results):
-    """A directory goes in as a folder holding its files and subfolders."""
-    folder = make_folder(os.path.basename(path.rstrip("/")) or "folder", path, parent)
-    results.append(folder)
-    for entry in sorted(os.listdir(path)):
-        full = os.path.join(path, entry)
-        if os.path.islink(full):
-            continue
-        if os.path.isdir(full):
-            put_tree(full, folder["id"], pad, keep, results)
-        elif os.path.isfile(full):
-            with open(full, "rb") as fh:
-                results.append(put_stream(fh, entry, full, "disk", pad=pad, parent=folder["id"]))
-    if not keep:
-        for root, dirs, files in os.walk(path, topdown=False):
-            for name in files:
-                full = os.path.join(root, name)
-                if not os.path.islink(full):
-                    os.unlink(full)
-                    scrub_traces(paths=[full])
-            for name in dirs:
-                try:
-                    os.rmdir(os.path.join(root, name))
-                except OSError:
-                    pass
-        try:
-            os.rmdir(path)
-        except OSError:
-            pass
+def folder_arg(folder):
+    if not folder:
+        return ""
+    with session():
+        require_unlocked()
+        return check_folder(folder)
+
+
+def put_path(path, args, parent, results):
+    if path.startswith("file://"):
+        path = uri_path("file://" + urllib.parse.urlparse(path).path)
+    path = os.path.abspath(path)
+    if inside(store_dir(), path) or inside(runtime_dir(), path) or inside(path, store_dir()):
+        raise Fail(t("holds_drawer", path))
+    # One of our own decrypted copies, pasted back: a plain copy of it.
+    own = inside(path, runtime_dir())
+    stored, originals, folders = [], [], []
+    try:
+        if os.path.isdir(path) and not os.path.islink(path) and not own:
+            store_tree(path, parent, not args.no_pad, stored, originals, folders)
+        elif os.path.isfile(path):
+            store_file(path, args.name or os.path.basename(path), not args.no_pad, parent,
+                       stored, originals, follow=True, own=own)
+        else:
+            raise Fail("not a regular file: %s" % path)
+        commit_store()
+    except BaseException:
+        # Nothing has been deleted yet: take back the half that went in, and
+        # the originals stay as the only copy.
+        with uninterrupted():
+            for meta in stored:
+                remove_item(meta)
+        raise
+    results.extend(stored)
+    if not args.keep and not own:
+        with uninterrupted():
+            kept = remove_originals(originals, folders)
+        if kept:
+            stored[0]["kept"] = True
+            print(t("kept", ", ".join(kept)), file=sys.stderr)
+    if not args.json:
+        print(t("snapshots", os.path.basename(path)), file=sys.stderr)
 
 
 def cmd_put(args):
     require_configured()
-    parent = ""
-    if getattr(args, "folder", None):
-        require_unlocked()
-        parent = check_folder(args.folder)
+    parent = folder_arg(args.folder)
     results = []
+    code = EXIT_OK
     if args.paths == ["-"] or not args.paths:
         name = args.name or "pasted-%s" % dt.datetime.now().strftime("%Y-%m-%d %H.%M.%S")
-        meta = put_stream(sys.stdin.buffer, name, args.origin or "stdin", args.kind or "stdin",
-                          pad=not args.no_pad, parent=parent)
-        results.append(meta)
+        results.append(put_stream(sys.stdin.buffer, name, args.origin or "stdin", args.kind or "stdin",
+                                  pad=not args.no_pad, parent=parent))
+        commit_store()
     else:
-        warnings = []
+        # Each one on its own: what cannot go in stays where it is.
         for path in args.paths:
-            if path.startswith("file://"):
-                path = urllib.parse.unquote(urllib.parse.urlparse(path).path)
-            path = os.path.abspath(path)
-            if os.path.isdir(path) and not os.path.islink(path):
-                put_tree(path, parent, not args.no_pad, args.keep, results)
-                warnings.append(t("snapshots", os.path.basename(path)))
-                continue
-            if not os.path.isfile(path):
-                raise Fail("not a regular file: %s" % path)
-            with open(path, "rb") as fh:
-                meta = put_stream(fh, args.name or os.path.basename(path), path, "disk",
-                                  pad=not args.no_pad, parent=parent)
-            if not args.keep:
-                os.unlink(path)
-                scrub_traces(paths=[path])
-            warnings.append(t("snapshots", os.path.basename(path)))
-            results.append(meta)
-        if not args.json:
-            for warning in warnings:
-                print(warning, file=sys.stderr)
+            try:
+                put_path(path, args, parent, results)
+            except (Fail, OSError) as error:
+                print("oma-gami: %s" % error, file=sys.stderr)
+                code = EXIT_ERR
     if args.json:
         out(results)
-    return EXIT_OK
+    return code
 
 
 def cmd_put_url(args):
@@ -1038,18 +1450,9 @@ def cmd_put_url(args):
     if parsed.scheme not in ("http", "https"):
         raise Fail("only http(s) URLs")
     name = args.name or safe_name(urllib.parse.unquote(os.path.basename(parsed.path)) or parsed.netloc)
-    proc = subprocess.Popen(
-        ["curl", "-fsSL", "--proto", "=https,http", "--max-time", "300", "--max-filesize", str(4 << 30), "--", url],
-        stdout=subprocess.PIPE)
-    parent = ""
-    if args.folder:
-        require_unlocked()
-        parent = check_folder(args.folder)
-    meta = put_stream(proc.stdout, name, url, "web", parent=parent)
-    if proc.wait() != 0:
-        for sub in ("d", "i"):
-            _unlink(p_store(sub, meta["id"]))
-        raise Fail("download failed: %s" % url)
+    meta = put_command(["curl", "-q", "-fsSL", "--proto", "=https,http", "--proto-redir", "=https,http",
+                        "--max-time", "300", "--max-filesize", str(4 << 30), "--", url],
+                       name, url, "web", folder_arg(args.folder))
     if args.json:
         out([meta])
     return EXIT_OK
@@ -1057,20 +1460,15 @@ def cmd_put_url(args):
 
 def cmd_paste(args):
     require_configured()
-    parent = ""
-    if args.folder:
-        require_unlocked()
-        parent = check_folder(args.folder)
+    parent = folder_arg(args.folder)
     types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True).stdout.split()
     stamp = dt.datetime.now().strftime("%Y-%m-%d %H.%M.%S")
     image = next((m for m in ("image/png", "image/jpeg", "image/webp", "image/gif") if m in types), None)
     uris = "text/uri-list" in types
     if image:
         ext = image.split("/")[1].replace("jpeg", "jpg")
-        proc = subprocess.Popen(["wl-paste", "--no-newline", "--type", image], stdout=subprocess.PIPE)
-        meta = put_stream(proc.stdout, "pasted-%s.%s" % (stamp, ext), "clipboard", "clipboard", parent=parent)
-        proc.wait()
-        results = [meta]
+        results = [put_command(["wl-paste", "--no-newline", "--type", image],
+                               "pasted-%s.%s" % (stamp, ext), "clipboard", "clipboard", parent)]
     elif uris:
         listing = subprocess.run(["wl-paste", "--no-newline", "--type", "text/uri-list"], capture_output=True, text=True).stdout
         paths = [line.strip() for line in listing.splitlines() if line.strip() and not line.startswith("#")]
@@ -1078,10 +1476,8 @@ def cmd_paste(args):
         return cmd_put(argparse.Namespace(paths=paths, name=None, keep=args.keep, json=args.json,
                                           no_pad=False, origin=None, kind=None, folder=parent))
     elif any(m.startswith("text/") or m in ("UTF8_STRING", "STRING", "TEXT") for m in types):
-        proc = subprocess.Popen(["wl-paste", "--no-newline", "--type", "text/plain"], stdout=subprocess.PIPE)
-        meta = put_stream(proc.stdout, "pasted-%s.txt" % stamp, "clipboard", "clipboard", parent=parent)
-        proc.wait()
-        results = [meta]
+        results = [put_command(["wl-paste", "--no-newline", "--type", "text/plain"],
+                               "pasted-%s.txt" % stamp, "clipboard", "clipboard", parent)]
     else:
         raise Fail("nothing to paste")
     if args.json:
@@ -1098,13 +1494,8 @@ def cmd_capture(args):
             return EXIT_OK
         geometry = sel.stdout.strip()
     command = ["grim"] + (["-g", geometry] if geometry else []) + ["-"]
-    proc = subprocess.Popen(command, stdout=subprocess.PIPE)
     name = "capture-%s.png" % dt.datetime.now().strftime("%Y-%m-%d %H.%M.%S")
-    meta = put_stream(proc.stdout, name, "screenshot", "screenshot")
-    if proc.wait() != 0:
-        for sub in ("d", "i"):
-            _unlink(p_store(sub, meta["id"]))
-        raise Fail("grim failed")
+    meta = put_command(command, name, "screenshot", "screenshot")
     if shutil.which("omarchy-notification-send"):
         subprocess.call(["omarchy-notification-send", "-g", "\U000F0100", "oma-gami", name],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1118,9 +1509,11 @@ def cmd_list(args):
     items = sorted(index.values(), key=lambda m: m.get("added", ""), reverse=True)
     if args.previews:
         os.makedirs(p_run("prev"), mode=0o700, exist_ok=True)
-        budget = PREVIEW_TOTAL
+        # The runtime folder is small and the whole session lives off it.
+        space = os.statvfs(p_run())
+        budget = min(PREVIEW_TOTAL, space.f_bavail * space.f_frsize // 4)
         for meta in items:
-            if not str(meta.get("mime", "")).startswith("image/") or meta.get("size", 0) > PREVIEW_LIMIT:
+            if meta.get("mime") not in PREVIEW_TYPES or meta.get("size", 0) > PREVIEW_LIMIT:
                 continue
             if budget < meta.get("size", 0):
                 break
@@ -1128,8 +1521,8 @@ def cmd_list(args):
             dest = p_run("prev", meta["id"])
             if not os.path.isfile(dest):
                 try:
-                    decrypt_to(p_store("d", meta["id"]), dest, meta["size"])
-                except Fail:
+                    decrypt_to(blob_of(meta), dest, meta["size"])
+                except (Fail, OSError):
                     continue
             meta["preview"] = dest
     if args.json:
@@ -1149,8 +1542,8 @@ def materialize(item_id):
     os.makedirs(folder, mode=0o700, exist_ok=True)
     dest = os.path.join(folder, safe_name(meta["name"]))
     if not os.path.isfile(dest):
-        decrypt_to(p_store("d", item_id), dest, meta["size"])
-        write_stamp(item_id, dest)
+        decrypt_to(blob_of(meta), dest, meta["size"])
+        write_stamp(item_id, stamp_of(dest))
     return dest
 
 
@@ -1162,34 +1555,33 @@ def stamp_of(path):
     return [st.st_mtime_ns, st.st_size]
 
 
-def write_stamp(item_id, path):
-    with open(p_run("open", item_id, ".stamp"), "w") as fh:
-        json.dump(stamp_of(path), fh)
+def write_stamp(item_id, stamp):
+    # Apart from the copies, which can have any name.
+    os.makedirs(p_run("stamps"), mode=0o700, exist_ok=True)
+    with open(p_run("stamps", item_id), "w") as fh:
+        json.dump(stamp, fh)
 
 
 def read_stamp(item_id):
     try:
-        with open(p_run("open", item_id, ".stamp")) as fh:
+        with open(p_run("stamps", item_id)) as fh:
             return json.load(fh)
     except (OSError, ValueError):
         return None
 
 
-def update_index(item_id, meta):
-    try:
-        with open(p_run("index.json")) as fh:
-            cache = json.load(fh)
-    except (OSError, ValueError):
-        cache = {}
-    cache[item_id] = meta
-    fd = os.open(p_run("index.json.part"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        json.dump(cache, fh, ensure_ascii=False)
-    os.replace(p_run("index.json.part"), p_run("index.json"))
+def edited_meta(meta, blob, size, head):
+    stored = {k: v for k, v in meta.items() if k not in ("id", "preview", "mtime")}
+    stored["blob"] = blob
+    stored["size"] = size
+    stored["mime"] = sniff_mime(stored["name"], head)
+    stored["modified"] = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+    return stored
 
 
-def sync_opened():
-    """Encrypt back every opened copy that changed since it was decrypted."""
+def sync_opened(failed=None):
+    """Encrypt back every opened copy that changed since it was decrypted.
+    With `failed`, notes there what could not be saved instead of raising."""
     folder = p_run("open")
     if not unlocked() or not os.path.isdir(folder):
         return []
@@ -1197,32 +1589,46 @@ def sync_opened():
     changed = []
     for item_id in sorted(os.listdir(folder)):
         meta = index.get(item_id)
-        if not meta or meta.get("kind") == "folder" or not re.fullmatch(r"[a-z2-7]{20}", item_id):
+        if not meta or meta.get("kind") == "folder":
             continue
         path = os.path.join(folder, item_id, safe_name(meta["name"]))
-        if not os.path.isfile(path):
+        try:
+            stamp = stamp_of(path)
+            if stamp == read_stamp(item_id):
+                continue
+            sync_one(item_id, meta, path)
+        except FileNotFoundError:
             continue
-        stamp = stamp_of(path)
-        if stamp == read_stamp(item_id):
+        except (Fail, OSError) as error:
+            if failed is None:
+                raise
+            failed[item_id] = (meta, path, error)
             continue
-        with open(path, "rb") as fh:
-            size, head = encrypt_stream(fh, p_store("d", item_id))
-        stored = {k: v for k, v in meta.items() if k not in ("id", "preview")}
-        stored["size"] = size
-        stored["mime"] = sniff_mime(stored["name"], head)
-        stored["modified"] = dt.datetime.now().astimezone().isoformat(timespec="seconds")
-        write_meta(item_id, stored)
-        stored["id"] = item_id
-        update_index(item_id, stored)
-        # The stamp is taken from what was read, so an edit made while this
-        # ran is picked up next time.
-        with open(p_run("open", item_id, ".stamp"), "w") as fh:
-            json.dump(stamp, fh)
-        prev = p_run("prev", item_id)
-        if os.path.isfile(prev):
-            wipe_file(prev)
+        # The stamp is taken from before it was read, so an edit made while
+        # this ran is picked up next time.
+        write_stamp(item_id, stamp)
         changed.append(item_id)
     return changed
+
+
+def sync_one(item_id, meta, path):
+    """The edit goes to a new blob and the metadata then switches to it in one
+    rename: a power cut leaves either version whole, never a mix."""
+    blob = new_id()
+    try:
+        with open(path, "rb") as fh:
+            stored = edited_meta(meta, blob, *encrypt_stream(fh, p_store("d", blob)))
+        fsync_dir(p_store("d"))
+        write_meta(item_id, stored)
+    except BaseException:
+        _unlink(p_store("d", blob))
+        raise
+    commit_store()
+    _unlink(blob_of(meta))
+    stored["id"] = item_id
+    change_index(item_id, stored)
+    if os.path.isfile(p_run("prev", item_id)):
+        wipe_file(p_run("prev", item_id))
 
 
 def cmd_sync(args):
@@ -1308,7 +1714,7 @@ def cmd_place(args):
             stored["pos"] = [int(match.group(1)), int(match.group(2))]
         write_meta(item_id, stored)
         stored["id"] = item_id
-        update_index(item_id, stored)
+        change_index(item_id, stored)
         index[item_id] = stored
     return EXIT_OK
 
@@ -1347,7 +1753,7 @@ def cmd_move(args):
         stored["parent"] = target
         write_meta(item_id, stored)
         stored["id"] = item_id
-        update_index(item_id, stored)
+        change_index(item_id, stored)
         index[item_id] = stored
         moved.append(item_id)
     if args.json:
@@ -1356,13 +1762,15 @@ def cmd_move(args):
 
 
 def unique_path(path):
-    if not os.path.exists(path):
+    if not os.path.lexists(path):
         return path
     stem, ext = os.path.splitext(path)
     n = 2
-    while os.path.exists("%s (%d)%s" % (stem, n, ext)):
+    folder, stem = os.path.split(stem)
+    stem = trim_name(stem, 240 - len(os.fsencode(ext)))
+    while os.path.lexists(os.path.join(folder, "%s (%d)%s" % (stem, n, ext))):
         n += 1
-    return "%s (%d)%s" % (stem, n, ext)
+    return os.path.join(folder, "%s (%d)%s" % (stem, n, ext))
 
 
 def restore_one(index, item_id, dest):
@@ -1371,24 +1779,35 @@ def restore_one(index, item_id, dest):
     origin = meta.get("origin", "")
     if dest:
         target = os.path.join(dest, safe_name(meta["name"]))
-    elif meta.get("kind") in ("disk", "folder") and origin.startswith("/"):
+    elif meta.get("kind") in ("disk", "folder") and origin.startswith("/") and not inside(origin, runtime_dir()):
         target = origin
     else:
         target = os.path.join(os.path.expanduser("~/Downloads"), safe_name(meta["name"]))
     os.makedirs(os.path.dirname(target), exist_ok=True)
-    target = unique_path(target)
     if meta.get("kind") == "folder":
+        target = unique_path(target)
         os.makedirs(target)
+        fsync_dir(os.path.dirname(target))
         for child in children(index, item_id):
             restore_one(index, child["id"], target)
     else:
-        decrypt_to(p_store("d", item_id), target, meta["size"])
-    remove_item(item_id)
+        target = decrypt_to(blob_of(meta), target, meta["size"], replace=False)
+        with contextlib.suppress(OSError):  # not every filesystem keeps these
+            if "mode" in meta:
+                os.chmod(target, meta["mode"] & 0o777)
+            if "mtime" in meta:
+                os.utime(target, ns=(meta["mtime"], meta["mtime"]))
+        fsync_dir(os.path.dirname(target))
+    # Only now, with the file safely out, does the drawer let go of it.
+    remove_item(meta)
     return target
 
 
 def cmd_restore(args):
     restored = []
+    require_unlocked()
+    # An edit saved a moment ago goes out with the file.
+    sync_opened()
     index = load_index()
     for item_id in args.ids:
         if valid_id(item_id) not in index:
@@ -1401,19 +1820,23 @@ def cmd_restore(args):
     return EXIT_OK
 
 
-def remove_item(item_id):
-    for sub in ("d", "i"):
-        _unlink(p_store(sub, item_id))
-    for folder in (p_run("open", item_id),):
+def remove_item(meta):
+    item_id = meta["id"]
+    with session():
+        # The metadata goes first: a cut in between leaves a stray blob, not
+        # an item that cannot be opened.
+        _unlink(p_store("i", item_id))
+        _unlink(blob_of(meta))
+        folder = p_run("open", item_id)
         if os.path.isdir(folder):
             for root, _, files in os.walk(folder):
                 for name in files:
                     wipe_file(os.path.join(root, name))
             shutil.rmtree(folder, ignore_errors=True)
-    prev = p_run("prev", item_id)
-    if os.path.isfile(prev):
-        wipe_file(prev)
-    drop_from_index(item_id)
+        _unlink(p_run("stamps", item_id))
+        if os.path.isfile(p_run("prev", item_id)):
+            wipe_file(p_run("prev", item_id))
+        change_index(item_id, None)
 
 
 def cmd_delete(args):
@@ -1421,10 +1844,11 @@ def cmd_delete(args):
     index = load_index()
     for item_id in args.ids:
         item_id = valid_id(item_id)
-        if index.get(item_id, {}).get("kind") == "folder":
+        meta = index.get(item_id) or {"id": item_id}
+        if meta.get("kind") == "folder":
             for child in descendants(index, item_id):
-                remove_item(child["id"])
-        remove_item(item_id)
+                remove_item(child)
+        remove_item(meta)
     return EXIT_OK
 
 
@@ -1522,16 +1946,30 @@ def main(argv):
 
     args = parser.parse_args(argv)
     old = os.umask(0o077)
+
+    def stop(number, frame):
+        # So that what was half done is undone on the way out.
+        raise SystemExit(128 + number)
+    term = signal.signal(signal.SIGTERM, stop)
+    exclusive = {cmd_unlock, cmd_grace, cmd_passwd, cmd_list, cmd_path, cmd_open, cmd_restore,
+                 cmd_place, cmd_mkdir, cmd_move, cmd_sync, cmd_delete}
     try:
-        return args.fn(args) or EXIT_OK
+        with session() if args.fn in exclusive else contextlib.nullcontext():
+            return args.fn(args) or EXIT_OK
     except Fail as error:
         print("oma-gami: %s" % error, file=sys.stderr)
         return error.code
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print("oma-gami: %s: %s" % (type(error).__name__, error), file=sys.stderr)
+        return EXIT_ERR
     except (KeyboardInterrupt, EOFError):
         return 130
     finally:
+        signal.signal(signal.SIGTERM, term)
         os.umask(old)
 
 
 if __name__ == "__main__":
+    # File names are bytes and need not be UTF-8.
+    sys.stdout.reconfigure(errors="surrogateescape")
     sys.exit(main(sys.argv[1:]))

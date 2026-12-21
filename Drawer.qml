@@ -86,7 +86,9 @@ Item {
         onDropped: function(drop) {
           if (!G.inGap(drawer.f, drop.x, drop.y)) return
           if (drop.hasUrls) drawer.service.putUrls(drop.urls, drawer.service.currentFolder)
-          drop.acceptProposedAction()
+          // As a copy: the backend deletes the original, once it is stored, and
+          // the app it came from must not do it before.
+          drop.accept(Qt.CopyAction)
         }
       }
     }

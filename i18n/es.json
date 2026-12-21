@@ -46,5 +46,14 @@
   "passwd.cancel": "Cancelar",
   "passwd.save": "Cambiar",
   "passwd.done": "Contraseña del cajón cambiada",
-  "menu.flapWindows": "Pliegue: mostrar ventanas"
+  "menu.flapWindows": "Pliegue: mostrar ventanas",
+  "notify.kept": "Algunos originales siguen en su sitio: cambiaron o no se pudieron borrar.",
+  "notify.notStored": "No se pudo guardar. El original no se ha tocado.",
+  "menu.deleteSure": "¿Borrar para siempre?",
+  "notify.partly": "Algunos no se pudieron guardar y siguen donde estaban. El resto ya está dentro.",
+  "notify.notOpened": "No se pudo abrir",
+  "notify.notRestored": "No se pudo restaurar. Sigue en el cajón.",
+  "notify.notDeleted": "No se pudo borrar",
+  "notify.editsKept": "Algunos cambios no se pudieron guardar: ¿está lleno el disco? Siguen cifrados en memoria y entrarán cuando vuelvas a desbloquear. Hazlo antes de reiniciar.",
+  "notify.editsLost": "Algunos cambios no se pudieron guardar al bloquear el cajón."
 }

@@ -19,6 +19,13 @@ Scope {
     target: corner.service
     function onCaptureRequested(name) { if (name === corner.screenName) corner.capture() }
   }
+  // A change of size does not change the list of screens. Later, so both
+  // sides of it are in.
+  Connections {
+    target: corner.modelData
+    function onWidthChanged() { Qt.callLater(corner.service.checkScreen) }
+    function onHeightChanged() { Qt.callLater(corner.service.checkScreen) }
+  }
   readonly property bool active: !!service && service.screenName === screenName && service.phase !== "closed"
 
   // ------------------------------------------------------------- hotspot
@@ -114,7 +121,9 @@ Scope {
       onExited: corner.service.unlift()
       onDropped: function(drop) {
         if (drop.hasUrls) corner.service.putUrls(drop.urls)
-        drop.acceptProposedAction()
+        // As a copy: the backend deletes the original, once it is stored, and
+        // the app it came from must not do it before.
+        drop.accept(Qt.CopyAction)
         corner.service.unlift()
       }
     }

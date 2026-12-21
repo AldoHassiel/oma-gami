@@ -220,5 +220,6 @@ function cardSpot(f, w, h, margin) {
     var at = { x: x + (cornerX - x) * k, y: y + (cornerY - y) * k }
     if (rectInGap(f, at.x, at.y, w, h, margin / 3)) return at
   }
-  return { x: cornerX, y: cornerY }
+  // Too tight for the margin: right up against the corner.
+  return { x: f.W - w - margin / 3, y: margin / 3 }
 }

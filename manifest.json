@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "aldo.oma-gami",
   "name": "oma-gami",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "aldo",
   "license": "MIT",
   "description": "An encrypted drawer behind the top-right corner of the desktop: fold the screen like paper to open it, drop files on the corner to lock them away",
